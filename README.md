@@ -1,0 +1,271 @@
+# Pixelwerk
+
+Plattformübergreifendes Bildbearbeitungstool in Rust (Windows, macOS, Linux) – mit Ebenen,
+nicht-destruktiven Effekten und 8, 16 oder 32 Bit pro Kanal.
+
+## Stack
+
+| Bereich        | Crate              | Warum |
+|----------------|--------------------|-------|
+| GUI            | `eframe` / `egui`  | Pure Rust, läuft nativ auf allen drei Plattformen, GPU-beschleunigt |
+| Bilder         | `image`            | PNG, JPEG, WebP, BMP, GIF, TIFF, ICO, OpenEXR, HDR + Basisoperationen |
+| Parallel       | `rayon`            | Pixelschleifen auf mehreren Kernen |
+| Projekte       | `zip`, `serde_json`| `.pixelwerk`-Datei |
+| Datei-Dialoge  | `rfd`              | Native Öffnen/Speichern-Dialoge pro Betriebssystem |
+| Priorität      | `thread-priority`  | Render-Threads mit niedriger Priorität |
+
+## Bauen & Starten
+
+Rust installieren: <https://rustup.rs>
+
+```sh
+cargo run                         # Debug
+cargo run -- bild.png             # direkt ein Bild öffnen
+cargo run -- projekt.pixelwerk    # oder ein Projekt
+cargo run --release               # schnell
+cargo test
+```
+
+**Linux** braucht zusätzlich ein paar Systembibliotheken, z. B. unter Debian/Ubuntu:
+
+```sh
+sudo apt install libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+```
+
+## Projektstruktur
+
+```
+src/
+├── main.rs          Einstiegspunkt, Fenster-Setup
+├── app.rs           Menüs, Werkzeuge, Ebenenpanel, Statusleiste, Dialoge, Shortcuts
+├── canvas.rs        Bildanzeige als Textur, Zoom/Pan, Maus → Bildkoordinaten
+├── document.rs      Geöffnetes Projekt: Ebenen, Auswahl, Undo-Logik
+├── layers.rs        Ebenenbaum: Gruppen, Container, verschieben, löschen, duplizieren
+├── mask.rs          Ebenenmasken: Graustufen-Map, Dichte, weiche Kante
+├── selection.rs     Auswahl: Formen, Zauberstab, verrechnen, verändern, Ameisenlinie
+├── vector.rs        Vektorebenen: Bezier-Pfade, teilen, füllen, rastern
+├── render.rs        Renderer mit Cache + Hintergrund-Thread, Leistungseinstellungen
+├── blend.rs         Blendmodi, Übereinanderlegen
+├── params.rs        Deklarative Einstellungen → Oberfläche, Speichern, Cache-Schlüssel
+├── effects/         Effekte (Trait `Effect`) und Leinwand-Transformationen
+├── generators.rs    Generatoren (Trait `Generator`): Farbfläche, Verlauf, Rauschen
+├── raster.rs        Pixelpuffer in 8/16/32 Bit, Umrechnung, Dithering, Anzeige
+├── history.rs       Undo/Redo mit Speicherbudget, Kachel-Diffs
+├── project.rs       Projektdatei .pixelwerk
+├── export.rs        Bilder laden, Ergebnis exportieren
+├── rng.rs           Reproduzierbarer Zufall (Seeds)
+└── tools/           Werkzeuge (Trait `Tool`): Pinsel, Radierer, Füllen (mit Toleranz),
+                     Pipette, Rechteck, Ellipse, Lasso, Zauberstab
+```
+
+Alles außer `app.rs` und `canvas.rs` hängt nicht von der GUI ab und ist mit Unit-Tests abgedeckt.
+
+## Ebenen
+
+Der Stapel besteht aus **Bildebenen**, **Generator-Ebenen** und **Effekt-Ebenen**. Jede Ebene hat
+Sichtbarkeit, Deckkraft und Blendmodus (Normal, Multiplizieren, Negativ multiplizieren,
+Ineinanderkopieren, Abdunkeln, Aufhellen, Addieren, Differenz).
+
+- Eine Bild- oder Generator-Ebene beginnt eine **Gruppe**: Effekte darüber (eingerückt) wirken nur
+  auf sie. Das Ergebnis wird dann auf die Ebenen darunter gelegt.
+- Eine **Einstellungsebene** (+ Einstellung, oder der Schalter „Einstellungsebene“) wirkt auf alles
+  darunter, wie in Photoshop. Effekte direkt darüber verfeinern sie.
+- Verschieben, Duplizieren und Löschen einer Gruppenebene nimmt ihre Effekte mit; Effekte bewegen
+  sich innerhalb ihrer Gruppe.
+- **Container** (+ Container, oder Strg+G für die gewählte Ebene) enthalten eigene Ebenen mit
+  **eigener Bit-Tiefe** – oder der darüber, dann sind sie eine normale Ebenengruppe. Sie werden für
+  sich gerendert (Einstellungsebenen darin wirken nur innerhalb) und am Ausgang umgerechnet:
+  von 32 Bit nach 8/16 Bit mit **Exposure und Profil** (sRGB, Reinhard, ACES, AgX, Linear).
+  Typisch: Leinwand in 16 Bit, darin ein 32-Bit-Container für ein Rendering samt HDR-Einstellungen.
+  Was sich im Container nicht ändert, bleibt im Cache – Malen darüber rechnet ihn nicht neu.
+  Neue Ebenen kommen in den Container, wenn er gewählt ist. Hoch/Runter (Strg+Bild↑/↓) schiebt eine Ebene samt Effekten in einen Container
+  daneben hinein bzw. am Rand wieder heraus. Strg+Shift+G löst einen Container auf. Effekte über einem Container wirken auf sein
+  Ergebnis.
+- Effekte mit Zufall (Körnung, Rauschen) haben einen **Seed**: gleiches Ergebnis bei jedem Rendern,
+  „Neu würfeln“ gibt neuen Zufall.
+- Pinsel, Radierer und Füllen malen in die gewählte Bildebene; die Pipette nimmt die Farbe aus dem
+  sichtbaren Gesamtbild.
+- Weitere Bilder kommen per Strg+I, „+ Bild…“ oder Drag & Drop als Ebene dazu (zentriert,
+  in die Bit-Tiefe der Leinwand umgerechnet).
+- „Ebene → Auf eine Ebene reduzieren“ ersetzt den Stapel durch das Ergebnis.
+
+**Rendern** läuft im Hintergrund, die Oberfläche bleibt bedienbar. Jeder Schritt wird zwischengespeichert
+und nur neu berechnet, wenn sich seine Eingaben oder Einstellungen ändern: Deckkraft oder Modus ändern
+rechnet den Effekt selbst nicht neu, Änderungen oben im Stapel lassen die Gruppen darunter in Ruhe.
+
+Beim **Malen** rechnet der Renderer nur das geänderte Rechteck neu – durch alle Effekte und Ebenen
+darüber (Weichzeichnen mit entsprechendem Rand); auch Anzeige und GPU-Textur werden nur dort
+aktualisiert. Effekte bekommen dafür `origin` (Position des Ausschnitts) und melden mit `margin`,
+wie weit sie um ein Pixel herum lesen.
+
+Generator-Ebenen kann man nicht bemalen (Cursor zeigt das); ein Klick bietet an, sie in eine
+Pixelebene umzuwandeln (auch: Layer → Convert to pixel layer).
+
+**Settings → Performance…**: wie viele Kerne rendern (Standard: drei Viertel) und ob mit niedriger
+Priorität (Standard: an), damit Musik, Videos und der Browser nicht ruckeln.
+**Settings → Interface brightness**: Helligkeit der Oberfläche (Standard: dunkelgrau).
+Einstellungen, View Transform und Fensterzustand bleiben über einen Neustart erhalten.
+
+Die Oberfläche ist auf Englisch; Code-Kommentare und diese Datei sind (noch) Deutsch.
+
+## Masken und Auswahl
+
+Wie in Photoshop sind Maske und Auswahl zwei verschiedene Dinge.
+
+**Ebenenmaske:** Jede Ebene kann eine Maske haben – Bild-, Generator-, Effekt- und
+Einstellungsebenen und Container. Sie ist eine Graustufen-Map, die man selbst malt:
+weiß = die Ebene wirkt, schwarz = man sieht, was darunter liegt, grau dazwischen.
+
+- **Anlegen:** Knopf **◑ Mask** im Ebenenpanel (oder Layer ▸ Add mask) – mit aktiver Auswahl
+  wird sie sofort zur Maske, sonst entsteht eine weiße. Im Maskenbereich zusätzlich
+  „Reveal all“ (weiß) oder „Hide all“ (schwarz); mit aktiver Auswahl
+  „Reveal selection“ / „Hide selection“ – die Auswahl wird zur Maske. Neue Generatoren und
+  Effekte bekommen eine aktive Auswahl automatisch als Maske.
+- **Malen:** das ◑ neben der Ebene anklicken (oder „Paint on: Mask“). Pinsel und Füllen malen
+  die Vordergrundfarbe als Grau, der Radierer die Hintergrundfarbe. **D** setzt
+  Schwarz/Weiß, **X** tauscht. Die **rote Anzeige** (\) zeigt, was verborgen ist.
+- **Einstellungen:** **Dichte** (wie stark Schwarz verbirgt) und **weiche Kante** – beides
+  nicht-destruktiv. Dazu **Invert**, **Select** (Maske als Auswahl laden), **Apply** (bei
+  Bildebenen: Verborgenes wird transparent), Kopieren/Einfügen, Löschen.
+- Am ◑: **Strg+Klick** lädt die Maske als Auswahl, **Shift+Klick** schaltet sie an/aus.
+
+**Auswahl:** gehört zum Bild, nicht zu einer Ebene, und wird als Ameisenlinie angezeigt.
+
+- **Rechteck (M)**, **Ellipse (O)**, **Lasso (L)**, **Zauberstab (W)** (Toleranz,
+  zusammenhängend, aus dem sichtbaren Bild), jeweils mit weicher Kante. Im Werkzeugpanel
+  New / Add / Subtract / Intersect, oder beim Ziehen **Shift** / **Alt** / **Shift+Alt**.
+  Klicken ohne Ziehen hebt die Auswahl auf.
+- **Select-Menü:** Alles (Strg+A), Aufheben (Strg+D), Umkehren (Strg+Shift+I), Verändern
+  (Erweitern, Verkleinern, Glätten, weiche Kante), aus Ebenenmaske laden.
+- Pinsel, Radierer und Füllen wirken **nur in der Auswahl**. **Entf** löscht die
+  ausgewählten Pixel (ohne Auswahl: die Ebene), **Alt+Rücktaste** / **Strg+Rücktaste** füllen
+  sie mit Vorder- / Hintergrundfarbe.
+- Auswahl und Masken sind Teil von Undo und Drehen/Spiegeln; Masken werden im Projekt (als PNG)
+  gespeichert, die Auswahl nicht. Malen auf einer Maske rechnet nur den geänderten Bereich neu.
+
+## Vektorebenen und Passes
+
+**Vektorebenen** enthalten Bezier-Pfade, gefüllt mit einer Farbe (wie Formebenen in Photoshop).
+„+ Vector layer“ legt eine leere an; der **Zeichenstift (P)** legt auch selbst eine an, wenn
+keine gewählt ist.
+
+- **Zeichenstift (P):** Klick = Eckpunkt, Ziehen = Kurvenpunkt mit Griffen (Alt: nur der Griff
+  nach vorne). Klick auf den ersten Punkt schließt den Pfad, Enter/Esc beendet ihn offen,
+  Rücktaste nimmt den letzten Punkt zurück. Klick auf eine vorhandene Kurve fügt einen Punkt ein.
+- **Pfadauswahl (A):** Punkte und Griffe ziehen (der Gegengriff dreht mit, Alt: nicht), eine
+  Kurve ziehen verschiebt den ganzen Teilpfad. Alt+Klick auf einen Punkt macht ihn eckig,
+  Alt+Ziehen zieht neue Griffe heraus, Entf löscht den gewählten Punkt.
+- **Make selection** (Strg+Enter, auch Select ▸ From vector paths): Auswahl aus den Pfaden,
+  Shift fügt hinzu, Alt zieht ab. Innere Pfade sind Löcher.
+- „Convert to pixel layer“ rastert die Pfade; Pfade drehen und spiegeln sich mit dem Bild.
+
+**Passes** liegen in einem eigenen Bereich unter den Ebenen: Bild- und Vektorebenen, die nicht
+im Bild erscheinen. „⏷ To passes“ / „⏶ To layers“ verschieben sie. Ist ein Pass gewählt, zeigt
+die Leinwand nur ihn – man kann darauf malen bzw. Pfade bearbeiten. Eine neue Pixel- oder
+Vektorebene bei gewähltem Pass landet ebenfalls in den Passes.
+
+Eine **Maske kann auf einen Pass verlinken** (Mask ▸ Source): Dann liefert ein Kanal des Passes
+(Red, Green, Blue, Luma oder Alpha) die Werte, Änderungen am Pass wirken sofort. Die eigene Map
+bleibt erhalten und gilt wieder, sobald der Link aufgehoben wird.
+
+**Pixel in eine Maske kopieren:** Strg+C kopiert die gewählte Ebene (mit Auswahl nur den
+ausgewählten Teil; beim Malen auf die Maske deren Map). Strg+V fügt beim Malen auf eine Maske
+in die Maske ein – bei farbigen Pixeln fragt Pixelwerk, ob Red, Green, Blue oder Luma die Maske
+wird. Sonst fügt Strg+V eine neue Pixelebene ein.
+
+## Bit-Tiefen
+
+| Modus | Kanal | Kodierung | Laden / Exportieren |
+|-------|-------|-----------|-------------------|
+| 8 Bit | `u8` | sRGB | alle Formate |
+| 16 Bit | `u16` | sRGB | PNG, TIFF |
+| 32 Bit Float | `f32` | linear, Werte > 1.0 erlaubt (HDR) | OpenEXR (laden auch Radiance HDR) |
+
+- Beim Öffnen wird die Genauigkeit der Datei übernommen (16-Bit-PNG → 16 Bit, EXR → 32 Bit).
+- **Image → Mode** wechselt die Bit-Tiefe der Leinwand und der Gruppen, die sie übernehmen
+  (ein Undo-Schritt). Container mit eigener Bit-Tiefe behalten sie.
+- **Bildebenen verlieren nie Genauigkeit.** Eine 32-Bit-Ebene in einer 16-Bit-Liste (Leinwand
+  oder Container) wird erst beim Rendern heruntergerechnet (gecacht, mit Dithering) – mit eigenem
+  **Output-Profil und Exposure** in ihren Eigenschaften, wie bei einem Container; stellt man die
+  Liste zurück auf 32 Bit, sind die Werte über 1.0 noch da. Weniger genaue Ebenen werden beim
+  Einfügen, Verschieben oder Umstellen verlustfrei hochgerechnet, damit man in voller Genauigkeit
+  malt. Kehrseite: Herunterstellen spart keinen Speicher.
+- Exportieren nimmt die höchste Tiefe, die das Format kann; geht Genauigkeit verloren (z. B. 16 Bit als
+  JPEG), steht ein Hinweis in der Statusleiste.
+- Blendmodi rechnen bei 8/16 Bit mit sRGB-Werten (wie Photoshop), bei 32 Bit in linearem Licht.
+- Angezeigt wird immer eine 8-Bit-Version. Bei 32 Bit regeln **Exposure** und **View Transform**
+  (Statusleiste oder View → View transform) nur die Anzeige, nicht das Bild:
+  sRGB (Standard, sieht aus wie 8/16 Bit, über 1.0 wird abgeschnitten), Reinhard, ACES Filmic, AgX,
+  Linear (none: lineare Werte ohne Kurve).
+- Export als PNG/TIFF fragt nach der Bit-Tiefe (8/16 Bit) und Dithering; aus 32 Bit wahlweise
+  mit eingerechnetem View Transform und Belichtung (so wie auf dem Bildschirm).
+
+## Undo
+
+Bis 100 Schritte bzw. 1 GiB. Ein ganzer Slider-Zug oder Pinselstrich ist ein Schritt.
+Pinselstriche speichern nur die geänderten 256×256-Kacheln; Einstellungsänderungen speichern den
+Ebenenstapel, der sich die Pixel mit dem aktuellen Stand teilt und daher fast nichts kostet.
+
+## Projekte
+
+Strg+S speichert ein `.pixelwerk`-Projekt: ein ZIP mit `project.json` (Leinwand, alle Ebenen,
+Einstellungen, Seeds) und den Bildebenen unter `images/` – 8/16 Bit als PNG, 32 Bit als OpenEXR,
+jedes Bild nur einmal. Das Projekt ist damit vollständig, auch wenn die Originalbilder verschoben werden.
+Effekte, die eine Pixelwerk-Version nicht kennt, werden beim Laden übersprungen (mit Hinweis);
+neue Einstellungen bekommen ihren Standardwert.
+
+Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
+
+## Bedienung
+
+| Aktion                        | Taste |
+|-------------------------------|-------|
+| Neu / Öffnen                  | Strg+N / Strg+O (macOS: ⌘) |
+| Bild als Ebene einfügen       | Strg+I oder Drag & Drop |
+| Neue Pixelebene (leer)        | Strg+Shift+N |
+| Projekt speichern / unter     | Strg+S / Strg+Shift+S |
+| Bild exportieren              | Strg+E |
+| Rückgängig / Wiederholen      | Strg+Z / Strg+Y oder Strg+Shift+Z |
+| Ebene duplizieren / löschen   | Strg+J / Entf |
+| In Container packen / auflösen | Strg+G / Strg+Shift+G |
+| Ebene hoch / runter           | Strg+Bild↑ / Strg+Bild↓ |
+| Einpassen / 100 %             | Strg+0 / Strg+1 |
+| Pinsel / Radierer / Füllen / Pipette | B / E / F / I |
+| Rechteck / Ellipse / Lasso / Zauberstab | M / O / L / W |
+| Auswahl hinzufügen / abziehen / Schnittmenge | Shift / Alt / Shift+Alt |
+| Alles / Aufheben / Umkehren   | Strg+A / Strg+D / Strg+Shift+I |
+| Auswahl löschen / mit Vorder- / Hintergrundfarbe füllen | Entf / Alt+Rücktaste / Strg+Rücktaste |
+| Farben Schwarz/Weiß / tauschen | D / X |
+| Rote Masken-Anzeige           | \ |
+| Zeichenstift / Pfadauswahl    | P / A |
+| Auswahl aus Pfaden            | Strg+Enter |
+| Kopieren / Einfügen           | Strg+C / Strg+V |
+| Zoom                          | Mausrad |
+| Verschieben                   | Mittlere Maustaste oder Leertaste + Ziehen |
+
+## Erweitern
+
+- **Neuer Effekt** (`src/effects/mod.rs`): Struct anlegen, `Effect` implementieren, in `EFFECTS`
+  eintragen. Die Einstellungen als `LazyLock<Vec<Param>>` beschreiben (`Param::slider`, `choice`,
+  `toggle`, `color`) – Oberfläche, Projektdatei und Cache ergeben sich daraus.
+  Pro-Pixel: `src.map_perceptual(|[r, g, b, a]| …)` bzw. `map_perceptual_xy` mit Position
+  (dann `origin` addieren – `src` kann ein Ausschnitt sein); liest der Effekt Nachbarpixel,
+  `margin()` überschreiben;
+  `imageops`: `map_raster!(src, img => imageops::…(img))`. Zufall über `rng::unit(rng::stream(seed, n), x, y)`.
+  `apply` muss bei gleichen Werten und gleichem Seed immer dasselbe liefern.
+- **Neuer Generator** (`src/generators.rs`): `Generator` implementieren, in `GENERATORS` eintragen;
+  `Raster::from_fn(w, h, depth, |x, y| [r, g, b, a])` erzeugt das Bild in jeder Bit-Tiefe.
+- **Neues Werkzeug** (`src/tools/`): `Tool` implementieren, in `default_tools()` eintragen. Die
+  Pixelarbeit generisch über `S: Sample` auf einer `View<S>` schreiben und mit
+  `with_view!(image, v => …)` aufrufen.
+- `id()` von Effekten und Generatoren steht in Projektdateien – nie ändern.
+- Farben laufen zwischen UI und Bild immer als sRGB `[f32; 4]` (0..1)
+  (`encode_color` / `decode_color` / `Raster::color_at`).
+
+## Nächste Schritte
+
+- **Später:** Effekte, die auf Passes verlinken; Pfade nachziehen; Auswahl → Pfad
+- Ebenen im Panel per Drag & Drop verschieben
+- **Phase 3:** Leinwandgröße, Skalieren, Freistellen, Ebenen verschieben/skalieren/drehen,
+  Schnellsuche, Zwischenablage, Kurven- und Verlaufseditor
+- Warnung bei ungespeicherten Änderungen beim Schließen
