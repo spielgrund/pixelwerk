@@ -105,6 +105,8 @@ pub enum LayerKind {
         values: Values,
         seed: u64,
         adjustment: bool,
+        /// Pass als zusätzliche Eingabe (nur Effekte mit `uses_pass`, z. B. Displace).
+        link: Option<crate::mask::PassLink>,
     },
     Container(Container),
     /// Bezier-Pfade, gefüllt mit einer Farbe.
@@ -179,6 +181,7 @@ impl Layer {
                 values: Values::defaults(effect.params()),
                 seed: rng::fresh_seed(),
                 adjustment,
+                link: None,
             },
         )
     }
@@ -257,14 +260,16 @@ impl Layer {
                     values: v1,
                     seed: s1,
                     adjustment: a1,
+                    link: l1,
                 },
                 LayerKind::Effect {
                     effect: e2,
                     values: v2,
                     seed: s2,
                     adjustment: a2,
+                    link: l2,
                 },
-            ) => e1.id() == e2.id() && v1 == v2 && s1 == s2 && a1 == a2,
+            ) => e1.id() == e2.id() && v1 == v2 && s1 == s2 && a1 == a2 && l1 == l2,
             (LayerKind::Container(a), LayerKind::Container(b)) => a.same(b),
             (LayerKind::Vector(a), LayerKind::Vector(b)) => a == b,
             _ => false,

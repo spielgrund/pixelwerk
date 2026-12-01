@@ -14,6 +14,12 @@
 //! liefern und bei gleichen Werten und gleichem Seed immer dasselbe Ergebnis haben
 //! (sonst funktioniert der Render-Cache nicht).
 
+mod color;
+mod filters;
+mod optics;
+
+pub use filters::Blur;
+
 use std::sync::LazyLock;
 
 use image::imageops;
@@ -21,6 +27,41 @@ use image::imageops;
 use crate::params::{Param, Values};
 use crate::raster::{map_raster, Raster};
 use crate::rng;
+
+/// Wo das Bild liegt, das ein Effekt bekommt: linke obere Ecke auf der Leinwand und Größe der
+/// ganzen Leinwand. Beim Malen bekommt ein Effekt nur einen Ausschnitt – wer von der Position
+/// abhängt (Rauschen, Verpixeln) oder eine Mitte braucht (Radial, Optik), rechnet damit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct At {
+    pub origin: [u32; 2],
+    pub canvas: [u32; 2],
+}
+
+impl At {
+    /// Das ganze Bild (Tests, Effekte direkt anwenden).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn whole(r: &Raster) -> Self {
+        let (w, h) = r.dimensions();
+        At {
+            origin: [0, 0],
+            canvas: [w, h],
+        }
+    }
+
+    /// Mitte in Pixeln des Ausschnitts für eine Position in Prozent der Leinwand.
+    pub fn center(&self, x_pct: f32, y_pct: f32) -> [f32; 2] {
+        [
+            x_pct / 100.0 * self.canvas[0] as f32 - self.origin[0] as f32 - 0.5,
+            y_pct / 100.0 * self.canvas[1] as f32 - self.origin[1] as f32 - 0.5,
+        ]
+    }
+
+    /// Halbe Diagonale der Leinwand (Abstand Mitte → Ecke).
+    pub fn half_diagonal(&self) -> f32 {
+        let [w, h] = self.canvas.map(|v| v as f32);
+        ((w * w + h * h).sqrt() / 2.0).max(1.0)
+    }
+}
 
 pub trait Effect: Send + Sync {
     /// Stabiler Name für Projektdateien – nie ändern.
@@ -39,21 +80,52 @@ pub trait Effect: Send + Sync {
         0
     }
 
-    /// `origin`: position of `src`'s top-left pixel in the whole image. `src` may be a
-    /// cut-out; effects whose result depends on the position (noise) must add it.
-    fn apply(&self, src: &Raster, v: &Values, seed: u64, origin: [u32; 2]) -> Raster;
+    /// `at`: where `src` lies on the canvas and how big the canvas is. `src` may be a
+    /// cut-out; effects whose result depends on the position (noise) must use it.
+    fn apply(&self, src: &Raster, v: &Values, seed: u64, at: At) -> Raster;
+
+    /// Liest einen verlinkten Pass (Displace, Variable Blur) – die Ebene bekommt dann eine
+    /// Auswahl „Source“ wie eine Maske.
+    fn uses_pass(&self) -> bool {
+        false
+    }
+
+    /// Mit Pass: `pass` sind die Werte 0..1 des gewählten Kanals, ein Wert pro Pixel von
+    /// `src` (gleicher Ausschnitt). `None`: kein Pass verlinkt oder er fehlt.
+    fn apply_with_pass(
+        &self,
+        src: &Raster,
+        _pass: Option<&[f32]>,
+        v: &Values,
+        seed: u64,
+        at: At,
+    ) -> Raster {
+        self.apply(src, v, seed, at)
+    }
 }
 
 /// Alle Effekte in Menü-Reihenfolge.
 pub static EFFECTS: &[&dyn Effect] = &[
     &BrightnessContrast,
+    &color::Lighting,
+    &color::Levels,
     &Curves,
-    &GradientMap,
+    &color::Exposure,
+    &color::HueSaturation,
+    &color::Ramp,
+    &color::Threshold,
+    &color::Posterize,
     &Tint,
     &Grayscale,
     &Invert,
     &Grain,
     &Blur,
+    &filters::Sharpen,
+    &filters::Structure,
+    &filters::Pixelate,
+    &optics::Optics,
+    &filters::Displace,
+    &filters::VariableBlur,
 ];
 
 pub fn by_id(id: &str) -> Option<&'static dyn Effect> {
@@ -78,44 +150,13 @@ impl Effect for Curves {
     fn params(&self) -> &'static [Param] {
         &CURVES_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: [u32; 2]) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
         let c = v.curves("curves");
         let master = c.master.sampler();
         let ch = [c.red.sampler(), c.green.sampler(), c.blue.sampler()];
         src.map_perceptual(|[r, g, b, a]| {
             let f = |i: usize, x: f32| master.eval(ch[i].eval(x));
             [f(0, r), f(1, g), f(2, b), a]
-        })
-    }
-}
-
-/// Verlaufsumsetzung: Helligkeit → Farbe des Verlaufs (dunkel = links, hell = rechts).
-pub struct GradientMap;
-
-static GRADIENT_MAP_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
-    vec![Param::gradient(
-        "gradient",
-        "Gradient",
-        crate::curves::Gradient::two([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
-    )]
-});
-
-impl Effect for GradientMap {
-    fn id(&self) -> &'static str {
-        "gradient_map"
-    }
-    fn name(&self) -> &'static str {
-        "Gradient Map"
-    }
-    fn params(&self) -> &'static [Param] {
-        &GRADIENT_MAP_PARAMS
-    }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: [u32; 2]) -> Raster {
-        let g = v.gradient("gradient");
-        src.map_perceptual(|[r, g2, b, a]| {
-            let l = (0.299 * r + 0.587 * g2 + 0.114 * b).clamp(0.0, 1.0);
-            let c = g.sample(l);
-            [c[0], c[1], c[2], a * c[3]]
         })
     }
 }
@@ -134,7 +175,7 @@ impl Effect for Grayscale {
     fn params(&self) -> &'static [Param] {
         &NO_PARAMS
     }
-    fn apply(&self, src: &Raster, _: &Values, _: u64, _: [u32; 2]) -> Raster {
+    fn apply(&self, src: &Raster, _: &Values, _: u64, _: At) -> Raster {
         src.map_perceptual(|[r, g, b, a]| {
             let l = 0.299 * r + 0.587 * g + 0.114 * b;
             [l, l, l, a]
@@ -154,7 +195,7 @@ impl Effect for Invert {
     fn params(&self) -> &'static [Param] {
         &NO_PARAMS
     }
-    fn apply(&self, src: &Raster, _: &Values, _: u64, _: [u32; 2]) -> Raster {
+    fn apply(&self, src: &Raster, _: &Values, _: u64, _: At) -> Raster {
         src.map_perceptual(|[r, g, b, a]| [1.0 - r, 1.0 - g, 1.0 - b, a])
     }
 }
@@ -178,7 +219,7 @@ impl Effect for BrightnessContrast {
     fn params(&self) -> &'static [Param] {
         &BC_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: [u32; 2]) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
         let offset = v.num("brightness") / 200.0;
         let factor = ((100.0 + v.num("contrast")) / 100.0).powi(2);
         let f = |x: f32| (x - 0.5) * factor + 0.5 + offset;
@@ -207,7 +248,7 @@ impl Effect for Tint {
     fn params(&self) -> &'static [Param] {
         &TINT_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: [u32; 2]) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
         let [cr, cg, cb, _] = v.color("color");
         let t = v.num("amount") / 100.0;
         let keep = v.bool("keep_light");
@@ -261,7 +302,8 @@ impl Effect for Grain {
     fn random(&self) -> bool {
         true
     }
-    fn apply(&self, src: &Raster, v: &Values, seed: u64, [ox, oy]: [u32; 2]) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, seed: u64, at: At) -> Raster {
+        let [ox, oy] = at.origin;
         let amount = v.num("amount") / 100.0 * 0.5;
         let gauss = v.choice("kind") == 1;
         let mono = v.bool("mono");
@@ -292,35 +334,6 @@ impl Effect for Grain {
                 ]
             }
         })
-    }
-}
-
-pub struct Blur;
-
-static BLUR_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
-    vec![Param::slider("sigma", "Radius (σ)", 0.1, 50.0, 2.0)
-        .decimals(1)
-        .unit(" px")
-        .logarithmic()]
-});
-
-impl Effect for Blur {
-    fn id(&self) -> &'static str {
-        "blur"
-    }
-    fn name(&self) -> &'static str {
-        "Blur"
-    }
-    fn params(&self) -> &'static [Param] {
-        &BLUR_PARAMS
-    }
-    fn margin(&self, v: &Values) -> u32 {
-        // imageops::blur reads about 3 σ; a little extra keeps the cut-out exact
-        (v.num("sigma") * 4.0).ceil() as u32 + 2
-    }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: [u32; 2]) -> Raster {
-        let sigma = v.num("sigma");
-        map_raster!(src, img => imageops::blur(img, sigma))
     }
 }
 
@@ -385,8 +398,8 @@ mod tests {
             for d in BitDepth::ALL {
                 let src =
                     Raster::from_fn(9, 7, d, |x, y| [x as f32 / 9.0, y as f32 / 7.0, 0.5, 1.0]);
-                let a = e.apply(&src, &defaults(e), 42, [0, 0]);
-                let b = e.apply(&src, &defaults(e), 42, [0, 0]);
+                let a = e.apply(&src, &defaults(e), 42, At::whole(&src));
+                let b = e.apply(&src, &defaults(e), 42, At::whole(&src));
                 assert_eq!(a.dimensions(), (9, 7), "{}", e.name());
                 assert_eq!(a.depth(), d, "{}", e.name());
                 assert!(
@@ -402,8 +415,8 @@ mod tests {
     fn grain_depends_on_seed() {
         let src = Raster::filled(16, 16, BitDepth::U8, [0.5, 0.5, 0.5, 1.0]);
         let v = defaults(&Grain);
-        assert!(!Grain.apply(&src, &v, 1, [0, 0]).region_eq(
-            &Grain.apply(&src, &v, 2, [0, 0]),
+        assert!(!Grain.apply(&src, &v, 1, At::whole(&src)).region_eq(
+            &Grain.apply(&src, &v, 2, At::whole(&src)),
             0,
             0,
             16,
@@ -422,13 +435,9 @@ mod tests {
             let results: Vec<[f32; 4]> = BitDepth::ALL
                 .iter()
                 .map(|&d| {
-                    e.apply(
-                        &Raster::filled(2, 2, d, [0.7, 0.3, 0.1, 1.0]),
-                        &defaults(e),
-                        0,
-                        [0, 0],
-                    )
-                    .color_at(0, 0)
+                    let src = Raster::filled(2, 2, d, [0.7, 0.3, 0.1, 1.0]);
+                    e.apply(&src, &defaults(e), 0, At::whole(&src))
+                        .color_at(0, 0)
                 })
                 .collect();
             for r in &results[1..] {
@@ -456,7 +465,7 @@ mod tests {
         });
         for &e in EFFECTS {
             let v = defaults(e);
-            let full = e.apply(&src, &v, 9, [0, 0]);
+            let full = e.apply(&src, &v, 9, At::whole(&src));
             let inner = crate::raster::Region {
                 x: 18,
                 y: 12,
@@ -464,7 +473,11 @@ mod tests {
                 h: 4,
             };
             let outer = inner.expand(e.margin(&v), 40, 30);
-            let part = e.apply(&src.crop_region(outer), &v, 9, [outer.x, outer.y]);
+            let at = At {
+                origin: [outer.x, outer.y],
+                canvas: [40, 30],
+            };
+            let part = e.apply(&src.crop_region(outer), &v, 9, at);
             let part = part.crop(inner.x - outer.x, inner.y - outer.y, inner.w, inner.h);
             assert!(
                 full.crop_region(inner)

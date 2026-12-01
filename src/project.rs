@@ -91,6 +91,8 @@ enum KindFile {
         values: Values,
         seed: u64,
         adjustment: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link: Option<LinkFile>,
     },
     Container {
         /// `null`: Bit-Tiefe darüber (Gruppe).
@@ -164,11 +166,18 @@ fn layer_files(
                     values,
                     seed,
                     adjustment,
+                    link,
                 } => KindFile::Effect {
                     id: effect.id().to_owned(),
                     values: values.clone(),
                     seed: *seed,
                     adjustment: *adjustment,
+                    link: link.and_then(|l| {
+                        Some(LinkFile {
+                            pass: *passes.get(&l.pass)?,
+                            channel: l.channel,
+                        })
+                    }),
                 },
                 LayerKind::Container(c) => KindFile::Container {
                     depth: c.depth,
@@ -368,12 +377,19 @@ impl Loader {
                     values,
                     seed,
                     adjustment,
+                    link,
                 } => match effects::by_id(&id) {
                     Some(effect) => LayerKind::Effect {
                         effect,
                         values: values.normalized(effect.params()),
                         seed,
                         adjustment,
+                        link: link.and_then(|l| {
+                            Some(PassLink {
+                                pass: *self.pass_ids.get(l.pass)?,
+                                channel: l.channel,
+                            })
+                        }),
                     },
                     None => {
                         self.warnings.push(format!(
@@ -630,7 +646,19 @@ mod tests {
             channel: Channel::Alpha,
         });
         top.mask = Some(mask);
-        let mut state = StackState::new(5, 4, BitDepth::U8, vec![top, Layer::vector("v", shape)]);
+        let mut displace = Layer::effect(crate::effects::by_id("displace").unwrap(), false);
+        if let LayerKind::Effect { link, .. } = &mut displace.kind {
+            *link = Some(PassLink {
+                pass: pass_a.id,
+                channel: Channel::Red,
+            });
+        }
+        let mut state = StackState::new(
+            5,
+            4,
+            BitDepth::U8,
+            vec![top, Layer::vector("v", shape), displace],
+        );
         state.passes = vec![pass_a, pass_b];
         let path = temp("passes.pixelwerk");
         save(&state, &path).unwrap();
@@ -644,7 +672,7 @@ mod tests {
             v,
             &state
                 .layers
-                .last()
+                .get(1)
                 .map(|l| match &l.kind {
                     LayerKind::Vector(s) => s.clone(),
                     _ => unreachable!(),
@@ -654,6 +682,11 @@ mod tests {
         let link = back.layers[0].mask.as_ref().unwrap().link.unwrap();
         assert_eq!(link.pass, back.passes[1].id, "link follows the pass");
         assert_eq!(link.channel, Channel::Alpha);
+        let LayerKind::Effect { link, .. } = &back.layers[2].kind else {
+            panic!("effect layer expected")
+        };
+        let link = link.expect("effect keeps its pass link");
+        assert_eq!((link.pass, link.channel), (back.passes[0].id, Channel::Red));
     }
 
     #[test]

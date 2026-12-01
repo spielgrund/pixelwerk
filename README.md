@@ -216,6 +216,34 @@ wird. Sonst fügt Strg+V eine neue Pixelebene ein.
   Verlaufsfarbe): Klick in den Balken setzt einen Stopp, Stopps ziehen, nach unten wegziehen
   löscht; Farbe, Position und Umkehren darunter.
 
+## Effekte
+
+Jeder Effekt geht als Effektebene (wirkt auf die Ebene darunter) oder als Einstellungsebene
+(wirkt auf alles darunter), auch über die Schnellsuche.
+
+- **Farbe:** Lighting (Belichtung, Kontrast, Lichter, Mitteltöne, Tiefen, Weiß, Schwarz – wie in
+  Lightroom), Brightness / Contrast, Levels, Curves, Exposure (in linearem Licht, für 32 Bit),
+  Hue / Saturation (auch mit HDR-Werten), **Ramp** (Verlauf nach Helligkeit, Durchschnitt,
+  hellstem/dunkelstem Kanal, Sättigung, Farbton oder einem Kanal; Mischmodi, Wiederholungen
+  gespiegelt oder mit Sprüngen, Verschieben, Umkehren, Stärke; Standard Schwarz → Weiß),
+  Threshold, Posterize, Tint, Grayscale, Invert.
+- **Blur:** Gauss, Box, Direction, Radial (Zoom) und Spin um eine Mitte, Lens (Bokeh-Scheibe);
+  wahlweise nur Rot, Grün, Blau, Alpha, nur die Helligkeit oder nur die Farbe.
+- **Sharpen:** Sharpen (direkte Nachbarn), Unsharp Mask (Radius, Schwelle) und Clarity
+  (Mitteltonkontrast); RGB oder nur Helligkeit; negative Stärke weicht auf.
+- **Structure:** Structure (feine Details), Clarity (größere Formen, Mitteltöne) und Dehaze
+  (Dunst entfernen oder hinzufügen).
+- **Optics:** Linsenfehler um eine optische Mitte – Bulge (Tonne/Kissen, optional bildfüllend),
+  chromatische Aberration rot/cyan oder **spektral**, Unschärfe zum Rand, Vignette (Stärke,
+  Größe, Weichheit).
+- **Weitere Filter:** Grain, Pixelate (Zellen hängen an der Leinwand). Filter rechnen in
+  linearem Licht mit vormultiplizierter Deckkraft – keine dunklen Säume an transparenten Kanten.
+- **Mit Pass:** Effekte können wie Masken auf einen **Pass verlinken** (Source + Kanal).
+  **Displace** verschiebt Pixel nach dem Pass (50 % Grau bleibt, Weiß/Schwarz verschieben am
+  weitesten in bzw. gegen die Richtung). **Variable Blur** macht weiß unscharf und schwarz
+  scharf (umkehrbar) – z. B. Tiefenunschärfe aus einem Tiefen-Pass. Änderungen am Pass wirken
+  sofort.
+
 ## Bit-Tiefen
 
 | Modus | Kanal | Kodierung | Laden / Exportieren |
@@ -310,7 +338,6 @@ Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
 
 ## Nächste Schritte
 
-- **Später:** Effekte, die auf Passes verlinken; Pfade nachziehen; Auswahl → Pfad
+- **Später:** Pfade nachziehen; Auswahl → Pfad
 - Ebenen im Panel per Drag & Drop verschieben
-- **Phase 4:** weitere Effekte
 - Warnung bei ungespeicherten Änderungen beim Schließen

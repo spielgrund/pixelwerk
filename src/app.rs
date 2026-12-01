@@ -3216,8 +3216,24 @@ fn properties_ui(
             values,
             seed,
             adjustment,
+            link,
         } => {
             ui.strong(effect.name());
+            if effect.uses_pass() {
+                ui.horizontal(|ui| {
+                    ui.label("Source");
+                    changed |= pass_link_ui(ui, ("fx_source", id), link, &mask_ui.passes, "None")
+                        .on_hover_text("The pass that drives this effect")
+                        .changed();
+                });
+                if mask_ui.passes.is_empty() {
+                    ui.weak(
+                        "Move an image or vector layer to the passes (⏷ To passes) to use it here.",
+                    );
+                } else if link.is_none() {
+                    ui.weak("Choose a pass as source.");
+                }
+            }
             changed |= ui
                 .checkbox(adjustment, "Adjustment layer")
                 .on_hover_text("Applies to everything below instead of only the layer below")
@@ -3236,6 +3252,59 @@ fn properties_ui(
     let is_image = matches!(layer.kind, LayerKind::Image(_));
     changed |= mask_section(ui, id, is_image, &mut layer.mask, action, mask_ui);
     changed
+}
+
+/// Auswahl eines Passes samt Kanal (Masken, Effekte mit Pass-Eingabe). `none`: Beschriftung
+/// ohne Link. Die Antwort ist „geändert“, wenn sich der Link geändert hat.
+fn pass_link_ui(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + Copy,
+    link: &mut Option<PassLink>,
+    passes: &[(LayerId, String)],
+    none: &str,
+) -> egui::Response {
+    let mut changed = false;
+    let current = match *link {
+        None => none.to_owned(),
+        Some(l) => passes
+            .iter()
+            .find(|(id, _)| *id == l.pass)
+            .map_or_else(|| "Missing pass".to_owned(), |(_, n)| short_name(n)),
+    };
+    let mut response = egui::ComboBox::from_id_salt((salt, "pass"))
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(link.is_none(), none).clicked() && link.is_some() {
+                *link = None;
+                changed = true;
+            }
+            for (pass, name) in passes {
+                let on = link.is_some_and(|l| l.pass == *pass);
+                if ui.selectable_label(on, name.as_str()).clicked() && !on {
+                    *link = Some(PassLink {
+                        pass: *pass,
+                        channel: link.map_or(Channel::Luma, |l| l.channel),
+                    });
+                    changed = true;
+                }
+            }
+        })
+        .response;
+    if let Some(l) = link {
+        egui::ComboBox::from_id_salt((salt, "channel"))
+            .selected_text(l.channel.label())
+            .show_ui(ui, |ui| {
+                for ch in Channel::ALL {
+                    changed |= ui
+                        .selectable_value(&mut l.channel, ch, ch.label())
+                        .changed();
+                }
+            });
+    }
+    if changed {
+        response.mark_changed();
+    }
+    response
 }
 
 /// Die Maske der gewählten Ebene. Rückgabe: wurde eine Einstellung geändert?
@@ -3297,45 +3366,9 @@ fn mask_section(
     });
     ui.horizontal(|ui| {
         ui.label("Source");
-        let current = match m.link {
-            None => "Own map".to_owned(),
-            Some(l) => mui
-                .passes
-                .iter()
-                .find(|(id, _)| *id == l.pass)
-                .map_or_else(|| "Missing pass".to_owned(), |(_, n)| short_name(n)),
-        };
-        egui::ComboBox::from_id_salt(("mask_source", id))
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(m.link.is_none(), "Own map").clicked() && m.link.is_some() {
-                    m.link = None;
-                    changed = true;
-                }
-                for (pass, name) in &mui.passes {
-                    let on = m.link.is_some_and(|l| l.pass == *pass);
-                    if ui.selectable_label(on, name.as_str()).clicked() && !on {
-                        m.link = Some(PassLink {
-                            pass: *pass,
-                            channel: m.link.map_or(Channel::Luma, |l| l.channel),
-                        });
-                        changed = true;
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Use a pass instead of the painted map – changes to it apply at once");
-        if let Some(link) = &mut m.link {
-            egui::ComboBox::from_id_salt(("mask_channel", id))
-                .selected_text(link.channel.label())
-                .show_ui(ui, |ui| {
-                    for ch in Channel::ALL {
-                        changed |= ui
-                            .selectable_value(&mut link.channel, ch, ch.label())
-                            .changed();
-                    }
-                });
-        }
+        changed |= pass_link_ui(ui, ("mask_source", id), &mut m.link, &mui.passes, "Own map")
+            .on_hover_text("Use a pass instead of the painted map – changes to it apply at once")
+            .changed();
     });
     if m.link.is_some() {
         ui.weak("Linked – painting changes the own map, which shows again when unlinked.");

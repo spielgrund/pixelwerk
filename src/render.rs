@@ -248,30 +248,45 @@ impl Renderer {
             effect,
             values,
             seed,
+            link,
             ..
         } = &layer.kind
         else {
             return input;
         };
         let (effect, seed) = (*effect, *seed);
+        let (w, h) = input.dimensions();
+        // Verlinkter Pass als zweite Eingabe (der Cache schneidet ihn wie das Bild zu)
+        let link = link.filter(|_| effect.uses_pass());
+        let pass = link.and_then(|l| self.pass_source(l.pass, w, h));
+        let channel = link.map(|l| l.channel);
         let key = hash_of(|h| {
             h.write(effect.id().as_bytes());
             values.hash_into(h);
             h.write_u64(seed);
+            channel.hash(h);
+            pass.is_some().hash(h);
         });
         let margin = effect.margin(values);
-        let raw = self.cached(
-            layer.id,
-            Stage::Effect,
-            vec![input.clone()],
-            key,
-            margin,
-            |i, origin| effect.apply(i[0], values, seed, origin),
-        );
+        let mut inputs = vec![input.clone()];
+        inputs.extend(pass);
+        let raw = self.cached(layer.id, Stage::Effect, inputs, key, margin, |i, origin| {
+            let at = crate::effects::At {
+                origin,
+                canvas: [w, h],
+            };
+            match (i.get(1), channel) {
+                (Some(p), Some(ch)) => {
+                    let values_of_pass = crate::mask::channel_values(p, ch);
+                    effect.apply_with_pass(i[0], Some(&values_of_pass), values, seed, at)
+                }
+                _ if effect.uses_pass() => effect.apply_with_pass(i[0], None, values, seed, at),
+                _ => effect.apply(i[0], values, seed, at),
+            }
+        });
         if !own_blend {
             return raw;
         }
-        let (w, h) = input.dimensions();
         let mask = self.layer_mask(layer, w, h);
         if layer.opacity >= 1.0 && layer.blend == BlendMode::Normal && mask.is_none() {
             return raw;
@@ -898,7 +913,7 @@ mod tests {
         let (w, h) = (120, 90);
         let mut blur = Layer::effect(&Blur, false);
         if let LayerKind::Effect { values, .. } = &mut blur.kind {
-            values.set("sigma", Value::Num(2.5));
+            values.set("radius", Value::Num(5.0));
         }
         let mut grain = Layer::effect(&Grain, false);
         grain.visible = false;
@@ -1024,6 +1039,33 @@ mod tests {
         // Pass weg → Maske wirkt nicht
         state.passes.clear();
         assert_eq!(r.render(&state).color_at(8, 1)[0], 1.0);
+    }
+
+    #[test]
+    fn effects_read_their_linked_pass() {
+        use crate::mask::{Channel, PassLink};
+        use crate::params::Value;
+        let (w, h) = (20, 4);
+        let stripes = Raster::from_fn(w, h, BitDepth::U8, |x, _| {
+            let v = if x < 10 { 0.0 } else { 1.0 };
+            [v, v, v, 1.0]
+        });
+        let pass = Layer::image("pass", Raster::filled(w, h, BitDepth::U8, [1.0; 4]));
+        let mut fx = Layer::effect(crate::effects::by_id("displace").unwrap(), false);
+        if let LayerKind::Effect { values, link, .. } = &mut fx.kind {
+            values.set("amount", Value::Num(4.0));
+            *link = Some(PassLink {
+                pass: pass.id,
+                channel: Channel::Luma,
+            });
+        }
+        let mut state = stack_sized(w, h, vec![Layer::image("img", stripes), fx]);
+        let mut r = Renderer::default();
+        // Ohne Pass wirkt Displace nicht
+        assert_eq!(r.render(&state).color_at(8, 1)[0], 0.0);
+        // Mit weißem Pass liest jedes Pixel 4 px weiter rechts
+        state.passes.push(pass);
+        assert!(r.render(&state).color_at(8, 1)[0] > 0.9);
     }
 
     #[test]
