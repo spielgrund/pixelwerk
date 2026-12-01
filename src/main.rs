@@ -4,10 +4,13 @@
 mod app;
 mod blend;
 mod canvas;
+mod curves;
 mod document;
+mod editors;
 mod effects;
 mod export;
 mod generators;
+mod geometry;
 mod history;
 mod layers;
 mod mask;

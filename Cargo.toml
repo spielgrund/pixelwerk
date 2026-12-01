@@ -22,6 +22,8 @@ serde_json = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # Render-Threads mit niedriger Priorität, damit andere Programme flüssig bleiben
 thread-priority = "1"
+# Zwischenablage des Systems (Bilder mit anderen Programmen austauschen)
+arboard = "3"
 
 # Bildverarbeitung ist im Debug-Build sehr langsam – Abhängigkeiten trotzdem optimieren.
 [profile.dev.package."*"]

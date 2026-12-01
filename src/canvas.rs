@@ -119,6 +119,20 @@ pub struct VectorOverlay {
     pub focus: Option<Point>,
 }
 
+/// Rahmen mit Griffen (Transformieren, Freistellen), in Bildkoordinaten.
+#[derive(Default)]
+pub struct FrameOverlay {
+    /// Ecken im Uhrzeigersinn ab oben links (leer: kein Rahmen).
+    pub corners: Vec<Point>,
+    pub handles: Vec<Point>,
+    /// Außerhalb abdunkeln (Freistellen).
+    pub shade: bool,
+    /// Dreh-Griff: (Kantenmitte, Griff).
+    pub knob: Option<[Point; 2]>,
+    /// Linie, z. B. vom Start- zum Endpunkt eines Verlaufs.
+    pub line: Option<[Point; 2]>,
+}
+
 /// Was die Zeichenfläche zeigen soll.
 pub struct CanvasView<'a> {
     pub image: &'a RgbaImage,
@@ -133,6 +147,8 @@ pub struct CanvasView<'a> {
     pub ants: Option<&'a [[Point; 2]]>,
     /// Pfade der gewählten Vektorebene.
     pub vector: Option<VectorOverlay>,
+    /// Rahmen zum Transformieren oder Freistellen.
+    pub frame: Option<FrameOverlay>,
     /// Kreis-Cursor in Bildpixeln.
     pub brush: Option<f32>,
 }
@@ -301,6 +317,11 @@ impl Canvas {
             draw_vector(&painter, rect.min, zoom, v);
         }
 
+        // --- Rahmen mit Griffen ------------------------------------------------
+        if let Some(f) = &view.frame {
+            draw_frame(&painter, rect, zoom, f);
+        }
+
         // --- Kontur beim Ziehen -------------------------------------------------
         if let Some((points, closed)) = &view.outline {
             let screen: Vec<Pos2> = points
@@ -325,6 +346,55 @@ impl Canvas {
         }
 
         events
+    }
+}
+
+/// Rahmen mit Griffen; beim Freistellen wird außerhalb abgedunkelt.
+fn draw_frame(painter: &egui::Painter, image: Rect, zoom: f32, f: &FrameOverlay) {
+    let at = |p: &Point| image.min + Vec2::new(p[0], p[1]) * zoom;
+    let screen: Vec<Pos2> = f.corners.iter().map(at).collect();
+    if f.shade && !screen.is_empty() {
+        let inner = Rect::from_points(&screen);
+        let shade = Color32::from_black_alpha(140);
+        let outer = image.union(inner);
+        for r in [
+            Rect::from_min_max(outer.min, Pos2::new(outer.max.x, inner.min.y)),
+            Rect::from_min_max(Pos2::new(outer.min.x, inner.max.y), outer.max),
+            Rect::from_min_max(
+                Pos2::new(outer.min.x, inner.min.y),
+                Pos2::new(inner.min.x, inner.max.y),
+            ),
+            Rect::from_min_max(
+                Pos2::new(inner.max.x, inner.min.y),
+                Pos2::new(outer.max.x, inner.max.y),
+            ),
+        ] {
+            painter.rect_filled(r.intersect(image), 0.0, shade);
+        }
+    }
+    for (width, color) in [
+        (3.0_f32, Color32::from_black_alpha(160)),
+        (1.0, Color32::WHITE),
+    ] {
+        let stroke = Stroke::new(width, color);
+        if !screen.is_empty() {
+            painter.add(egui::Shape::closed_line(screen.clone(), stroke));
+        }
+        for [a, b] in f.line.iter().chain(f.knob.iter()) {
+            painter.line_segment([at(a), at(b)], stroke);
+        }
+    }
+    if let Some([_, k]) = &f.knob {
+        painter.circle(
+            at(k),
+            5.0,
+            Color32::WHITE,
+            Stroke::new(1.0_f32, Color32::BLACK),
+        );
+    }
+    for h in &f.handles {
+        let r = Rect::from_center_size(at(h), Vec2::splat(8.0));
+        painter.rect(r, 0.0, Color32::WHITE, Stroke::new(1.0_f32, Color32::BLACK));
     }
 }
 

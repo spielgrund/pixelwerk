@@ -12,6 +12,7 @@ nicht-destruktiven Effekten und 8, 16 oder 32 Bit pro Kanal.
 | Parallel       | `rayon`            | Pixelschleifen auf mehreren Kernen |
 | Projekte       | `zip`, `serde_json`| `.pixelwerk`-Datei |
 | Datei-Dialoge  | `rfd`              | Native Öffnen/Speichern-Dialoge pro Betriebssystem |
+| Zwischenablage | `arboard`          | Bilder mit anderen Programmen austauschen |
 | Priorität      | `thread-priority`  | Render-Threads mit niedriger Priorität |
 
 ## Bauen & Starten
@@ -38,12 +39,17 @@ sudo apt install libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape
 src/
 ├── main.rs          Einstiegspunkt, Fenster-Setup
 ├── app.rs           Menüs, Werkzeuge, Ebenenpanel, Statusleiste, Dialoge, Shortcuts
+├── app/             frame.rs (Transformieren, Freistellen, Größen-Dialoge),
+│                    clipboard.rs (Zwischenablage), search.rs (Schnellsuche)
 ├── canvas.rs        Bildanzeige als Textur, Zoom/Pan, Maus → Bildkoordinaten
 ├── document.rs      Geöffnetes Projekt: Ebenen, Auswahl, Undo-Logik
 ├── layers.rs        Ebenenbaum: Gruppen, Container, verschieben, löschen, duplizieren
 ├── mask.rs          Ebenenmasken: Graustufen-Map, Dichte, weiche Kante
 ├── selection.rs     Auswahl: Formen, Zauberstab, verrechnen, verändern, Ameisenlinie
 ├── vector.rs        Vektorebenen: Bezier-Pfade, teilen, füllen, rastern
+├── geometry.rs      Leinwand-/Bildgröße, Freistellen, Ebenen verschieben/skalieren/drehen
+├── curves.rs        Gradationskurven (monotoner Spline) und Farbverläufe als Werte
+├── editors.rs       Kurven- und Verlaufseditor für die Ebenen-Einstellungen
 ├── render.rs        Renderer mit Cache + Hintergrund-Thread, Leistungseinstellungen
 ├── blend.rs         Blendmodi, Übereinanderlegen
 ├── params.rs        Deklarative Einstellungen → Oberfläche, Speichern, Cache-Schlüssel
@@ -54,11 +60,12 @@ src/
 ├── project.rs       Projektdatei .pixelwerk
 ├── export.rs        Bilder laden, Ergebnis exportieren
 ├── rng.rs           Reproduzierbarer Zufall (Seeds)
-└── tools/           Werkzeuge (Trait `Tool`): Pinsel, Radierer, Füllen (mit Toleranz),
-                     Pipette, Rechteck, Ellipse, Lasso, Zauberstab
+└── tools/           Werkzeuge (Trait `Tool`): Verschieben, Freistellen, Pinsel, Radierer,
+                     Füllen (mit Toleranz), Pipette, Rechteck, Ellipse, Lasso, Zauberstab,
+                     Zeichenstift, Pfadauswahl
 ```
 
-Alles außer `app.rs` und `canvas.rs` hängt nicht von der GUI ab und ist mit Unit-Tests abgedeckt.
+Alles außer `app.rs`, `app/`, `canvas.rs` und `editors.rs` hängt nicht von der GUI ab und ist mit Unit-Tests abgedeckt.
 
 ## Ebenen
 
@@ -136,7 +143,9 @@ weiß = die Ebene wirkt, schwarz = man sieht, was darunter liegt, grau dazwische
   New / Add / Subtract / Intersect, oder beim Ziehen **Shift** / **Alt** / **Shift+Alt**.
   Klicken ohne Ziehen hebt die Auswahl auf.
 - **Select-Menü:** Alles (Strg+A), Aufheben (Strg+D), Umkehren (Strg+Shift+I), Verändern
-  (Erweitern, Verkleinern, Glätten, weiche Kante), aus Ebenenmaske laden.
+  (Erweitern, Verkleinern, Glätten, weiche Kante), aus Ebenenmaske laden, **aus der Transparenz
+  der Ebene** (auch Knopf „Select pixels“ oder Strg+Klick auf den Ebenennamen; Shift fügt
+  hinzu, Alt zieht ab).
 - Pinsel, Radierer und Füllen wirken **nur in der Auswahl**. **Entf** löscht die
   ausgewählten Pixel (ohne Auswahl: die Ebene), **Alt+Rücktaste** / **Strg+Rücktaste** füllen
   sie mit Vorder- / Hintergrundfarbe.
@@ -172,6 +181,40 @@ bleibt erhalten und gilt wieder, sobald der Link aufgehoben wird.
 ausgewählten Teil; beim Malen auf die Maske deren Map). Strg+V fügt beim Malen auf eine Maske
 in die Maske ein – bei farbigen Pixeln fragt Pixelwerk, ob Red, Green, Blue oder Luma die Maske
 wird. Sonst fügt Strg+V eine neue Pixelebene ein.
+
+## Transformieren, Größe, Freistellen
+
+- **Verschieben / Transformieren (V):** Um die gewählte Ebene liegt ein Rahmen. Innen ziehen
+  verschiebt (sofort übernommen, um ganze Pixel – verlustfrei). Ein Griff skaliert (Shift:
+  Seitenverhältnis halten), der runde Griff über der oberen Kante oder außerhalb ziehen
+  dreht (Shift: 15°-Schritte); dann läuft eine
+  **freie Transformation**, die immer vom Original rechnet: Enter übernimmt, Esc verwirft.
+  **Strg+T** startet sie direkt. Im Werkzeugpanel: X/Y, Breite/Höhe in %, Winkel, Spiegeln.
+- Gilt für Bild- und Vektorebenen (Pfade bleiben scharf) und – bei „Paint on: Mask“ – für die
+  Maske. **Mit Auswahl** bewegt sich nur der ausgewählte Teil, die Auswahl wandert mit.
+- Bildebenen sind so groß wie die Leinwand: Was nach dem Übernehmen außerhalb liegt, ist weg.
+- **Freistellen (C):** Rechteck aufziehen, mit den Griffen anpassen, Enter stellt frei.
+  Auch: Image ▸ Crop to selection.
+- **Image ▸ Image size…** skaliert alles (Ebenen, Masken, Auswahl, Pfade), mit Prozentangabe
+  und festem Seitenverhältnis. **Image ▸ Canvas size…** ändert die Leinwand mit Anker; neue
+  Fläche ist transparent, in Masken weiß.
+
+## Zwischenablage, Schnellsuche, Kurven und Verläufe
+
+- **Strg+C** kopiert die gewählte Ebene (mit Auswahl nur das Rechteck darum), auch in die
+  Zwischenablage des Systems. **Strg+V** fügt an derselben Stelle wieder ein – oder ein Bild
+  aus einem anderen Programm (zentriert). Intern bleibt die volle Bit-Tiefe erhalten.
+- **Schnellsuche (Strg+F):** Befehle, Werkzeuge, Effekte und Generatoren tippen, mit ↑/↓
+  wählen, Enter führt aus.
+- **Curves** (Effekt/Einstellungsebene): Kurven für RGB, Rot, Grün und Blau. Klick setzt einen
+  Punkt, Ziehen verschiebt, Doppelklick oder aus dem Feld ziehen löscht.
+- **Verlauf (Generator „Gradient“):** linear oder radial, Start- und Endpunkt zieht man mit dem
+  Verschieben-Werkzeug (V) direkt auf der Leinwand (Shift: 45°-Schritte) oder stellt sie in
+  Prozent der Leinwand ein. **Repeat:** None (Endfarbe bleibt), Repeat (beginnt neu), Mirror
+  (läuft hin und zurück).
+- **Verlaufseditor** im Generator „Gradient“ und im Effekt **Gradient Map** (Helligkeit →
+  Verlaufsfarbe): Klick in den Balken setzt einen Stopp, Stopps ziehen, nach unten wegziehen
+  löscht; Farbe, Position und Umkehren darunter.
 
 ## Bit-Tiefen
 
@@ -230,6 +273,9 @@ Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
 | In Container packen / auflösen | Strg+G / Strg+Shift+G |
 | Ebene hoch / runter           | Strg+Bild↑ / Strg+Bild↓ |
 | Einpassen / 100 %             | Strg+0 / Strg+1 |
+| Verschieben / Freistellen     | V / C |
+| Frei transformieren           | Strg+T (Enter übernimmt, Esc verwirft) |
+| Schnellsuche                  | Strg+F |
 | Pinsel / Radierer / Füllen / Pipette | B / E / F / I |
 | Rechteck / Ellipse / Lasso / Zauberstab | M / O / L / W |
 | Auswahl hinzufügen / abziehen / Schnittmenge | Shift / Alt / Shift+Alt |
@@ -266,6 +312,5 @@ Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
 
 - **Später:** Effekte, die auf Passes verlinken; Pfade nachziehen; Auswahl → Pfad
 - Ebenen im Panel per Drag & Drop verschieben
-- **Phase 3:** Leinwandgröße, Skalieren, Freistellen, Ebenen verschieben/skalieren/drehen,
-  Schnellsuche, Zwischenablage, Kurven- und Verlaufseditor
+- **Phase 4:** weitere Effekte
 - Warnung bei ungespeicherten Änderungen beim Schließen

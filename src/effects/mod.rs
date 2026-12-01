@@ -47,6 +47,8 @@ pub trait Effect: Send + Sync {
 /// Alle Effekte in Menü-Reihenfolge.
 pub static EFFECTS: &[&dyn Effect] = &[
     &BrightnessContrast,
+    &Curves,
+    &GradientMap,
     &Tint,
     &Grayscale,
     &Invert,
@@ -59,6 +61,64 @@ pub fn by_id(id: &str) -> Option<&'static dyn Effect> {
 }
 
 // --- Farbe --------------------------------------------------------------------
+
+/// Gradationskurven: erst die Kurve des Kanals, dann die Gesamtkurve (wie in Photoshop).
+pub struct Curves;
+
+static CURVES_PARAMS: LazyLock<Vec<Param>> =
+    LazyLock::new(|| vec![Param::curves("curves", "Curves")]);
+
+impl Effect for Curves {
+    fn id(&self) -> &'static str {
+        "curves"
+    }
+    fn name(&self) -> &'static str {
+        "Curves"
+    }
+    fn params(&self) -> &'static [Param] {
+        &CURVES_PARAMS
+    }
+    fn apply(&self, src: &Raster, v: &Values, _: u64, _: [u32; 2]) -> Raster {
+        let c = v.curves("curves");
+        let master = c.master.sampler();
+        let ch = [c.red.sampler(), c.green.sampler(), c.blue.sampler()];
+        src.map_perceptual(|[r, g, b, a]| {
+            let f = |i: usize, x: f32| master.eval(ch[i].eval(x));
+            [f(0, r), f(1, g), f(2, b), a]
+        })
+    }
+}
+
+/// Verlaufsumsetzung: Helligkeit → Farbe des Verlaufs (dunkel = links, hell = rechts).
+pub struct GradientMap;
+
+static GRADIENT_MAP_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    vec![Param::gradient(
+        "gradient",
+        "Gradient",
+        crate::curves::Gradient::two([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+    )]
+});
+
+impl Effect for GradientMap {
+    fn id(&self) -> &'static str {
+        "gradient_map"
+    }
+    fn name(&self) -> &'static str {
+        "Gradient Map"
+    }
+    fn params(&self) -> &'static [Param] {
+        &GRADIENT_MAP_PARAMS
+    }
+    fn apply(&self, src: &Raster, v: &Values, _: u64, _: [u32; 2]) -> Raster {
+        let g = v.gradient("gradient");
+        src.map_perceptual(|[r, g2, b, a]| {
+            let l = (0.299 * r + 0.587 * g2 + 0.114 * b).clamp(0.0, 1.0);
+            let c = g.sample(l);
+            [c[0], c[1], c[2], a * c[3]]
+        })
+    }
+}
 
 pub struct Grayscale;
 

@@ -14,6 +14,8 @@
 //!   App mit der Auswahl des Dokuments verrechnet.
 //! - **Vektor** (Zeichenstift, Pfadauswahl, `edits_vector`): bearbeiten die Pfade der
 //!   gewählten Vektorebene.
+//! - **Rahmen** (Verschieben/Transformieren, Freistellen, `special`): die App zeigt einen
+//!   Rahmen mit Griffen und rechnet selbst (siehe `geometry`).
 
 mod brush;
 mod fill;
@@ -134,6 +136,15 @@ pub enum ToolResult {
     Deselect,
 }
 
+/// Werkzeuge, die die App selbst behandelt (Rahmen mit Griffen statt Pixelarbeit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Special {
+    /// Ebene verschieben, skalieren, drehen.
+    Transform,
+    /// Bild freistellen.
+    Crop,
+}
+
 /// Tasten, die Vektorwerkzeuge bekommen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorKey {
@@ -232,10 +243,59 @@ pub trait Tool {
 
     /// Eine andere Ebene ist gewählt: laufende Bearbeitung vergessen.
     fn vector_reset(&mut self) {}
+
+    /// Rahmenwerkzeug, das die App behandelt.
+    fn special(&self) -> Option<Special> {
+        None
+    }
+}
+
+/// Verschieben und frei Transformieren (V).
+pub struct MoveTool;
+
+impl Tool for MoveTool {
+    fn name(&self) -> &'static str {
+        "Move / Transform"
+    }
+    fn key(&self) -> char {
+        'V'
+    }
+    fn modifies_image(&self) -> bool {
+        false
+    }
+    fn hint(&self) -> &'static str {
+        "Drag inside: move. Drag a handle: scale (Shift: keep proportions). Drag the round knob or outside: rotate (Shift: 15° steps). Enter applies, Esc cancels. With a selection only the selected pixels move."
+    }
+    fn special(&self) -> Option<Special> {
+        Some(Special::Transform)
+    }
+}
+
+/// Freistellen (C).
+pub struct CropTool;
+
+impl Tool for CropTool {
+    fn name(&self) -> &'static str {
+        "Crop"
+    }
+    fn key(&self) -> char {
+        'C'
+    }
+    fn modifies_image(&self) -> bool {
+        false
+    }
+    fn hint(&self) -> &'static str {
+        "Drag a rectangle, adjust it with the handles, Enter crops, Esc cancels. Drag past the image to enlarge the canvas (transparent)."
+    }
+    fn special(&self) -> Option<Special> {
+        Some(Special::Crop)
+    }
 }
 
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
     vec![
+        Box::new(MoveTool),
+        Box::new(CropTool),
         Box::new(Brush::paint()),
         Box::new(Brush::eraser()),
         Box::new(Fill),

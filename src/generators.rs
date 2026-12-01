@@ -51,12 +51,60 @@ pub struct Gradient;
 static GRADIENT_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
     vec![
         Param::choice("shape", "Shape", &["Linear", "Radial"], 0),
-        Param::color("a", "Start", [0.05, 0.05, 0.1, 1.0]),
-        Param::color("b", "End", [0.95, 0.6, 0.3, 1.0]),
-        Param::slider("angle", "Angle", -180.0, 180.0, 90.0).unit("°"),
-        Param::slider("scale", "Size", 10.0, 300.0, 100.0).unit(" %"),
+        Param::gradient(
+            "gradient",
+            "Colors",
+            crate::curves::Gradient::two([0.05, 0.05, 0.1, 1.0], [0.95, 0.6, 0.3, 1.0]),
+        ),
+        Param::choice("repeat", "Repeat", &["None", "Repeat", "Mirror"], 0)
+            .tip("Beyond the end point: keep the last color, start again, or go back and forth"),
+        Param::slider("x0", "Start X", -100.0, 200.0, 50.0)
+            .unit(" %")
+            .decimals(1)
+            .tip("Drag the points on the canvas with the Move tool (V)"),
+        Param::slider("y0", "Start Y", -100.0, 200.0, 0.0)
+            .unit(" %")
+            .decimals(1),
+        Param::slider("x1", "End X", -100.0, 200.0, 50.0)
+            .unit(" %")
+            .decimals(1),
+        Param::slider("y1", "End Y", -100.0, 200.0, 100.0)
+            .unit(" %")
+            .decimals(1),
     ]
 });
+
+impl Gradient {
+    /// Start- und Endpunkt in Pixeln (gespeichert in Prozent der Leinwand).
+    pub fn points(v: &Values, w: u32, h: u32) -> [[f32; 2]; 2] {
+        let at = |x: &str, y: &str| [v.num(x) / 100.0 * w as f32, v.num(y) / 100.0 * h as f32];
+        [at("x0", "y0"), at("x1", "y1")]
+    }
+
+    /// Punkt in Pixeln → Werte in Prozent.
+    pub fn set_point(v: &mut Values, end: bool, p: [f32; 2], w: u32, h: u32) {
+        let (kx, ky) = if end { ("x1", "y1") } else { ("x0", "y0") };
+        let pct = |c: f32, size: u32| (c / size.max(1) as f32 * 100.0).clamp(-100.0, 200.0);
+        v.set(kx, crate::params::Value::Num(pct(p[0], w)));
+        v.set(ky, crate::params::Value::Num(pct(p[1], h)));
+    }
+}
+
+/// Position im Verlauf je nach Wiederholung: aus (begrenzt), wiederholen, spiegeln.
+fn repeat(t: f32, mode: usize) -> f32 {
+    match mode {
+        1 => t.rem_euclid(1.0),
+        2 => {
+            let m = t.rem_euclid(2.0);
+            if m > 1.0 {
+                2.0 - m
+            } else {
+                m
+            }
+        }
+        _ => t.clamp(0.0, 1.0),
+    }
+}
 
 impl Generator for Gradient {
     fn id(&self) -> &'static str {
@@ -69,24 +117,22 @@ impl Generator for Gradient {
         &GRADIENT_PARAMS
     }
     fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values, _: u64) -> Raster {
-        let (a, b) = (v.color("a"), v.color("b"));
+        let gradient = v.gradient("gradient");
         let radial = v.choice("shape") == 1;
-        let (sin, cos) = v.num("angle").to_radians().sin_cos();
-        let scale = v.num("scale") / 100.0;
-        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-        // Halbe Ausdehnung des Bildes in Richtung des Winkels
-        let half = (cx * cos.abs() + cy * sin.abs()).max(1.0) * scale;
-        let radius = (cx * cx + cy * cy).sqrt().max(1.0) * scale;
+        let mode = v.choice("repeat");
+        let [p0, p1] = Gradient::points(v, w, h);
+        let d = [p1[0] - p0[0], p1[1] - p0[1]];
+        let len2 = (d[0] * d[0] + d[1] * d[1]).max(1e-6);
+        let len = len2.sqrt();
 
         Raster::from_fn(w, h, depth, |x, y| {
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let (dx, dy) = (x as f32 + 0.5 - p0[0], y as f32 + 0.5 - p0[1]);
             let t = if radial {
-                (dx * dx + dy * dy).sqrt() / radius
+                (dx * dx + dy * dy).sqrt() / len
             } else {
-                ((dx * cos + dy * sin) / half + 1.0) / 2.0
-            }
-            .clamp(0.0, 1.0);
-            std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t)
+                (dx * d[0] + dy * d[1]) / len2
+            };
+            gradient.sample(repeat(t, mode))
         })
     }
 }
@@ -179,13 +225,28 @@ mod tests {
 
     #[test]
     fn linear_gradient_runs_from_start_to_end() {
+        use crate::params::Value;
         let mut v = Values::defaults(Gradient.params());
-        v.set("angle", crate::params::Value::Num(0.0));
+        for (k, n) in [("x0", 0.0), ("y0", 50.0), ("x1", 100.0), ("y1", 50.0)] {
+            v.set(k, Value::Num(n));
+        }
         let r = Gradient.generate(100, 1, BitDepth::U16, &v, 0);
         let (left, right) = (r.color_at(0, 0), r.color_at(99, 0));
         assert!(
             (left[0] - 0.05).abs() < 0.02 && (right[0] - 0.95).abs() < 0.02,
             "{left:?} {right:?}"
         );
+        // Endpunkt in der Mitte: wiederholen beginnt neu, spiegeln läuft zurück
+        v.set("x1", Value::Num(50.0));
+        v.set("repeat", Value::Choice(1));
+        let r = Gradient.generate(100, 1, BitDepth::U16, &v, 0);
+        assert!(r.color_at(52, 0)[0] < 0.2, "repeat starts again");
+        v.set("repeat", Value::Choice(2));
+        let r = Gradient.generate(100, 1, BitDepth::U16, &v, 0);
+        assert!(r.color_at(52, 0)[0] > 0.8, "mirror goes back");
+        assert!(r.color_at(99, 0)[0] < 0.2);
+        // Punkte setzen und lesen
+        Gradient::set_point(&mut v, true, [25.0, 1.0], 100, 1);
+        assert_eq!(Gradient::points(&v, 100, 1)[1], [25.0, 1.0]);
     }
 }

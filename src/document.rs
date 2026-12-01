@@ -233,6 +233,16 @@ impl Document {
         result
     }
 
+    /// Stapel und Auswahl ändern, ohne Undo-Schritt – für Vorschauen (Transformieren).
+    /// Vor dem Übernehmen den Ausgangsstand so wiederherstellen und dann
+    /// [`Document::apply_with_selection`] aufrufen.
+    pub fn preview(&mut self, f: impl FnOnce(&mut StackState, &mut Option<Arc<Raster>>)) {
+        self.finish_interaction();
+        self.end_paint();
+        f(&mut self.state, &mut self.selection);
+        self.mark_changed();
+    }
+
     /// Auswahl setzen (`None`: aufheben) – ein Undo-Schritt.
     pub fn set_selection(&mut self, selection: Option<Raster>) {
         self.apply_with_selection(|_, sel| *sel = selection.map(Arc::new));

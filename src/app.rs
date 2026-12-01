@@ -1,5 +1,9 @@
 //! Hauptanwendung: Menüs, Werkzeuge, Ebenenpanel, Statusleiste, Dialoge.
 
+mod clipboard;
+mod frame;
+mod search;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +17,7 @@ use crate::document::{Document, Target};
 use crate::effects::{self, Effect};
 use crate::export::{self, ExportOptions};
 use crate::generators::{self, Generator};
+use crate::geometry;
 use crate::layers::{self, Layer, LayerId, LayerKind, StackState};
 use crate::mask::{self, Channel, Mask, PassLink};
 use crate::params::{self, params_ui};
@@ -24,6 +29,10 @@ use crate::selection::{self, gray_of, Combine, Edit, Modify};
 use crate::tools::{self, Opt, Point, Tool, ToolResult, ToolState, VectorKey};
 use crate::vector::VectorShape;
 
+use clipboard::{Clip, SystemClipboard};
+use frame::{BoundsCache, CanvasSizeDialog, CropSession, ImageSizeDialog, TransformSession};
+use search::QuickSearch;
+
 /// Was mit dem Ebenenstapel passieren soll (aus Menüs, Panel oder Tastatur).
 #[derive(Clone, Copy)]
 enum LayerAction {
@@ -34,6 +43,8 @@ enum LayerAction {
     AddVectorLayer,
     /// Auswahl aus den Pfaden der gewählten Vektorebene.
     VectorToSelection,
+    /// Auswahl aus der Deckkraft (Transparenz) der gewählten Ebene.
+    AlphaToSelection,
     /// Gewählte Bild- oder Vektorebene in die Passes.
     ToPasses,
     /// Gewählten Pass zurück zu den Ebenen.
@@ -243,7 +254,8 @@ pub struct EditorApp {
     /// Pixel für „Select ▸ Modify“ (Erweitern, Verkleinern, Glätten, Weiche Kante).
     modify_amount: f32,
     /// Kopierte Pixel (Strg+C) – eine Ebene, ein Ausschnitt oder eine Masken-Map.
-    clipboard: Option<Arc<Raster>>,
+    clipboard: Option<Clip>,
+    system_clipboard: SystemClipboard,
     /// Farbige Pixel in eine Maske einfügen: welcher Kanal? (Ebene, Pixel)
     paste_dialog: Option<(LayerId, Arc<Raster>)>,
     /// Ebene, für die Vektorwerkzeuge zuletzt galten (Wechsel → zurücksetzen).
@@ -252,6 +264,16 @@ pub struct EditorApp {
     ants: Option<(usize, Vec<[Point; 2]>)>,
     /// Gedrückte Tasten (Shift, Alt) für Auswahlwerkzeuge.
     modifiers: Modifiers,
+    /// Laufende Transformation (Verschieben-Werkzeug, Strg+T).
+    transform: Option<TransformSession>,
+    /// Rechteck des Freistellwerkzeugs.
+    crop: CropSession,
+    bounds_cache: BoundsCache,
+    /// Verschieben-Werkzeug auf einer Verlaufsebene: gezogener Punkt (true = Endpunkt).
+    gradient_grab: Option<bool>,
+    canvas_size_dialog: Option<CanvasSizeDialog>,
+    image_size_dialog: Option<ImageSizeDialog>,
+    quick_search: Option<QuickSearch>,
 
     new_dialog: Option<NewImageDialog>,
     export_dialog: Option<ExportDialog>,
@@ -307,10 +329,18 @@ impl EditorApp {
             },
             modify_amount: 4.0,
             clipboard: None,
+            system_clipboard: SystemClipboard::default(),
             paste_dialog: None,
             vector_layer: None,
             ants: None,
             modifiers: Modifiers::NONE,
+            transform: None,
+            crop: CropSession::default(),
+            bounds_cache: None,
+            gradient_grab: None,
+            canvas_size_dialog: None,
+            image_size_dialog: None,
+            quick_search: None,
             new_dialog: None,
             export_dialog: None,
             rasterize_dialog: None,
@@ -329,6 +359,8 @@ impl EditorApp {
     // --- Dokument -----------------------------------------------------------
 
     fn set_document(&mut self, doc: Document) {
+        self.transform = None;
+        self.crop = CropSession::default();
         self.doc = Some(doc);
         self.serial += 1;
         self.composite = None;
@@ -364,6 +396,7 @@ impl EditorApp {
     }
 
     fn save_project(&mut self, save_as: bool) {
+        self.commit_transform();
         let Some(doc) = &mut self.doc else { return };
         let target = match (save_as, doc.path()) {
             (false, Some(p)) => Some(p.to_path_buf()),
@@ -435,18 +468,25 @@ impl EditorApp {
     }
 
     fn undo(&mut self) {
+        if self.transform.is_some() {
+            self.cancel_transform();
+            return;
+        }
+        self.crop = CropSession::default();
         if let Some(doc) = &mut self.doc {
             doc.undo();
         }
     }
 
     fn redo(&mut self) {
+        self.commit_transform();
         if let Some(doc) = &mut self.doc {
             doc.redo();
         }
     }
 
     fn set_depth(&mut self, depth: BitDepth) {
+        self.commit_transform();
         let Some(doc) = &mut self.doc else { return };
         if doc.depth() == depth {
             return;
@@ -459,6 +499,7 @@ impl EditorApp {
     }
 
     fn transform(&mut self, t: &'static effects::Transform) {
+        self.commit_transform();
         let Some(doc) = &mut self.doc else { return };
         doc.apply_with_selection(|s, selection| {
             let (s_w, s_h) = (s.width, s.height);
@@ -528,6 +569,7 @@ impl EditorApp {
     }
 
     fn run_action(&mut self, action: LayerAction) {
+        self.commit_transform();
         if let LayerAction::AddImage = action {
             self.add_image_dialog();
             return;
@@ -558,6 +600,10 @@ impl EditorApp {
             }
             LayerAction::VectorToSelection => {
                 self.vector_to_selection();
+                return;
+            }
+            LayerAction::AlphaToSelection => {
+                self.alpha_to_selection();
                 return;
             }
             LayerAction::Rasterize(id) => {
@@ -910,6 +956,12 @@ impl EditorApp {
         if pressed(cmd, Key::D) {
             self.deselect();
         }
+        if pressed(cmd, Key::T) {
+            self.start_free_transform();
+        }
+        if pressed(cmd, Key::F) {
+            self.open_quick_search();
+        }
         if pressed(cmd, Key::E) {
             self.export();
         }
@@ -942,6 +994,13 @@ impl EditorApp {
 
         // Nur, wenn kein Textfeld aktiv ist
         if !ctx.wants_keyboard_input() {
+            // Transformieren / Freistellen: Enter übernimmt, Esc verwirft
+            for (key, enter) in [(Key::Enter, true), (Key::Escape, false)] {
+                let down = ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none());
+                if down && self.frame_key(enter) {
+                    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+                }
+            }
             // Vektorwerkzeuge auf einer Vektorebene bekommen Enter, Esc, Rücktaste und Entf
             if self.vector_tool_active() {
                 for (key, vk) in [
@@ -1012,6 +1071,9 @@ impl EditorApp {
 
     fn handle_canvas_events(&mut self, ev: CanvasEvents) {
         self.cursor = ev.hover;
+        if self.frame_events(&ev) {
+            return;
+        }
         if self.tools[self.active_tool].edits_vector() {
             self.vector_events(ev);
             return;
@@ -1267,6 +1329,42 @@ impl EditorApp {
     }
 
     /// Auswahl aus den Pfaden der gewählten Vektorebene (Shift: hinzufügen, Alt: abziehen).
+    /// Auswahl aus der Deckkraft der gewählten Ebene (wie Strg+Klick auf die Miniatur in
+    /// Photoshop). Shift: hinzufügen, Alt: abziehen, beides: Schnittmenge.
+    fn alpha_to_selection(&mut self) {
+        let op =
+            Combine::from_modifiers(self.modifiers.shift, self.modifiers.alt, Combine::Replace);
+        let Some(doc) = &mut self.doc else { return };
+        let Some(id) = doc.selected() else {
+            self.status = "Select a layer to load its transparency as selection".to_owned();
+            return;
+        };
+        let (w, h) = doc.size();
+        let depth = doc.state().depth_of(id);
+        let pixels = match doc.state().layer(id).map(|l| &l.kind) {
+            Some(LayerKind::Image(r)) => Some((**r).clone()),
+            Some(LayerKind::Vector(shape)) => Some(shape.render(w, h, depth)),
+            Some(LayerKind::Generator {
+                generator,
+                values,
+                seed,
+            }) => Some(generator.generate(w, h, depth, values, *seed)),
+            _ => None,
+        };
+        let Some(pixels) = pixels else {
+            self.status = "Effects and containers have no pixels of their own".to_owned();
+            return;
+        };
+        let coverage = mask::channel_values(&pixels, Channel::Alpha);
+        let new = selection::combine(doc.selection().map(|s| &**s), &coverage, op, w, h);
+        self.status = if new.is_some() {
+            "Selection from the layer's transparency".to_owned()
+        } else {
+            "The layer is fully transparent – nothing selected".to_owned()
+        };
+        doc.set_selection(new);
+    }
+
     fn vector_to_selection(&mut self) {
         let Some(id) = self.selected_vector() else {
             self.status = "Select a vector layer to make a selection from its paths".to_owned();
@@ -1318,6 +1416,7 @@ impl EditorApp {
             self.status = "Effects and containers have no pixels to copy".to_owned();
             return;
         };
+        let mut offset = [0, 0];
         if let Some(sel) = doc.selection() {
             if let Some(outside) = selection::inverse(Some(sel), w, h) {
                 let edit = if on_mask {
@@ -1327,37 +1426,63 @@ impl EditorApp {
                 };
                 selection::edit(&mut pixels, &outside, edit);
             }
+            // Nur das Rechteck um die Auswahl
+            if let Some([x, y, cw, ch]) = geometry::selection_bounds(sel) {
+                pixels = pixels.crop(x, y, cw, ch);
+                offset = [x as i64, y as i64];
+            }
         }
-        self.clipboard = Some(Arc::new(pixels));
-        self.status = if on_mask {
+        let what = if on_mask {
             "Mask copied"
         } else {
             "Pixels copied"
+        };
+        self.set_clipboard(pixels, offset, what);
+    }
+
+    /// Intern merken und in die Zwischenablage des Systems legen.
+    fn set_clipboard(&mut self, pixels: Raster, offset: [i64; 2], what: &str) {
+        let system = self.system_clipboard.write(&pixels);
+        self.clipboard = Some(Clip {
+            pixels: Arc::new(pixels),
+            offset: Some(offset),
+        });
+        self.status = match system {
+            Ok(()) => what.to_owned(),
+            Err(e) => format!("{what} (not to the system clipboard: {e})"),
+        };
+    }
+
+    /// Was eingefügt wird: ein Bild aus einem anderen Programm, sonst die eigene Kopie.
+    fn clip_to_paste(&mut self) -> Option<Clip> {
+        if let Some(r) = self.system_clipboard.read_foreign() {
+            return Some(Clip {
+                pixels: Arc::new(r),
+                offset: None,
+            });
         }
-        .to_owned();
+        self.clipboard.clone()
     }
 
     /// Strg+V: beim Malen auf eine Maske in die Maske (farbige Pixel: Kanal wählen),
     /// sonst als neue Pixelebene.
     fn paste(&mut self) {
-        let Some(clip) = self.clipboard.clone() else {
-            self.status = "Nothing copied yet (Ctrl+C)".to_owned();
+        let Some(clip) = self.clip_to_paste() else {
+            self.status = "Nothing to paste – copy something first (Ctrl+C)".to_owned();
             return;
         };
+        let Some(doc) = &mut self.doc else { return };
+        let (w, h) = doc.size();
         if self.mask_target {
-            if let Some(id) = self.doc.as_ref().and_then(|d| d.selected()) {
-                self.paste_into_mask(id, clip);
+            if let Some(id) = doc.selected() {
+                let placed = Arc::new(clip.place(w, h, BitDepth::U8));
+                self.paste_into_mask(id, placed);
                 return;
             }
         }
-        let Some(doc) = &mut self.doc else { return };
-        let (w, h) = doc.size();
         let selected = doc.selected();
         let depth = doc.state().depth_for_new_group(selected);
-        let layer = Layer::image(
-            "Pasted",
-            project::fit_to_canvas((*clip).clone(), w, h, depth),
-        );
+        let layer = Layer::image("Pasted", clip.place(w, h, depth));
         let id = layer.id;
         doc.apply(|s| s.insert_group(selected, layer));
         doc.select(id);
@@ -1402,6 +1527,7 @@ impl EditorApp {
 
     /// Ergebnis eines Auswahlwerkzeugs mit der Auswahl des Dokuments verrechnen.
     fn apply_tool_result(&mut self, result: ToolResult) {
+        self.commit_transform();
         let feather = self.tool_state.feather;
         let op = Combine::from_modifiers(
             self.modifiers.shift,
@@ -1433,6 +1559,7 @@ impl EditorApp {
     }
 
     fn select_all(&mut self) {
+        self.commit_transform();
         let Some(doc) = &mut self.doc else { return };
         let (w, h) = doc.size();
         doc.set_selection(Some(selection::all(w, h)));
@@ -1440,6 +1567,7 @@ impl EditorApp {
     }
 
     fn deselect(&mut self) {
+        self.commit_transform();
         let Some(doc) = &mut self.doc else { return };
         if doc.selection().is_some() {
             doc.set_selection(None);
@@ -1448,6 +1576,7 @@ impl EditorApp {
     }
 
     fn inverse_selection(&mut self) {
+        self.commit_transform();
         let Some(doc) = &mut self.doc else { return };
         let (w, h) = doc.size();
         let inv = selection::inverse(doc.selection().map(|s| &**s), w, h);
@@ -1456,6 +1585,7 @@ impl EditorApp {
     }
 
     fn modify_selection(&mut self, op: Modify) {
+        self.commit_transform();
         let amount = self.modify_amount;
         let Some(doc) = &mut self.doc else { return };
         let Some(sel) = doc.selection().cloned() else {
@@ -1468,6 +1598,7 @@ impl EditorApp {
 
     /// Ausgewählte Pixel der gewählten Ebene (oder ihrer Maske) löschen oder füllen.
     fn edit_selection(&mut self, what: SelectionEdit) {
+        self.commit_transform();
         let block = self.paint_block();
         let (fg, bg) = (self.tool_state.color, self.tool_state.background);
         let on_mask = self.mask_target;
@@ -1515,6 +1646,7 @@ impl EditorApp {
     }
 
     fn mask_action(&mut self, action: MaskAction) {
+        self.commit_transform();
         let Some(doc) = &mut self.doc else { return };
         let Some(id) = doc.selected() else { return };
         let (w, h) = doc.size();
@@ -1525,13 +1657,15 @@ impl EditorApp {
             .map(|m| m.map.clone());
         match action {
             MaskAction::Copy => {
-                self.clipboard = map;
-                self.status = "Mask copied".to_owned();
+                if let Some(map) = map {
+                    self.set_clipboard((*map).clone(), [0, 0], "Mask copied");
+                }
                 return;
             }
             MaskAction::Paste => {
-                if let Some(clip) = self.clipboard.clone() {
-                    self.paste_into_mask(id, clip);
+                if let Some(clip) = self.clip_to_paste() {
+                    let placed = Arc::new(clip.place(w, h, BitDepth::U8));
+                    self.paste_into_mask(id, placed);
                 }
                 return;
             }
@@ -1670,6 +1804,28 @@ impl EditorApp {
                     }
                     ui.separator();
                     if ui
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Free transform").shortcut_text("Ctrl+T"),
+                        )
+                        .on_hover_text("Move, scale and rotate the selected layer (or its mask)")
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.start_free_transform();
+                    }
+                    if ui
+                        .button("Quick search…")
+                        .on_hover_text(
+                            "Find commands, tools, effects and generators by name (Ctrl+F)",
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.open_quick_search();
+                    }
+                    ui.separator();
+                    if ui
                         .add_enabled(has_doc, egui::Button::new("Copy").shortcut_text("Ctrl+C"))
                         .on_hover_text(
                             "Pixels of the selected layer (or its mask) – within the selection",
@@ -1680,10 +1836,7 @@ impl EditorApp {
                         self.copy();
                     }
                     if ui
-                        .add_enabled(
-                            self.clipboard.is_some(),
-                            egui::Button::new("Paste").shortcut_text("Ctrl+V"),
-                        )
+                        .add_enabled(has_doc, egui::Button::new("Paste").shortcut_text("Ctrl+V"))
                         .on_hover_text("As a new layer – or into the mask while painting on it")
                         .clicked()
                     {
@@ -1786,6 +1939,17 @@ impl EditorApp {
                         ui.close_menu();
                         self.vector_to_selection();
                     }
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("From layer transparency"))
+                        .on_hover_text(
+                            "Select the visible pixels of the selected layer
+                             (Ctrl+click the layer name; Shift: add, Alt: subtract)",
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.alpha_to_selection();
+                    }
                     ui.separator();
                     let has_mask = self
                         .doc
@@ -1815,6 +1979,29 @@ impl EditorApp {
                         ui.separator();
                         ui.weak("Layers keep their precision – switching back restores it");
                     });
+                    ui.separator();
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("Image size…"))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.open_image_size();
+                    }
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("Canvas size…"))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.open_canvas_size();
+                    }
+                    let has_sel = self.doc.as_ref().is_some_and(|d| d.selection().is_some());
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Crop to selection"))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.crop_to_selection();
+                    }
                     ui.separator();
                     for t in effects::TRANSFORMS {
                         if ui
@@ -2106,6 +2293,7 @@ impl EditorApp {
                         }
                     }
                 }
+                self.frame_panel(ui);
                 if !hint.is_empty() {
                     ui.add_space(4.0);
                     ui.weak(hint);
@@ -2204,6 +2392,7 @@ impl EditorApp {
                         let mut select = None;
                         let mut select_mask = None;
                         let mut load_mask = None;
+                        let mut load_alpha = false;
                         let (ctrl, shift) = (self.modifiers.command, self.modifiers.shift);
                         for row in doc.state().rows(&self.collapsed) {
                             let Some(layer) = doc.state_mut().layer_mut(row.id) else {
@@ -2247,15 +2436,21 @@ impl EditorApp {
                                     .on_hover_text(if long {
                                         format!(
                                             "{}
-Click: edit the layer's pixels",
+Click: edit the layer's pixels
+Ctrl+click: select its pixels",
                                             layer.name
                                         )
                                     } else {
-                                        "Click: edit the layer's pixels".to_owned()
+                                        "Click: edit the layer's pixels
+Ctrl+click: select its pixels"
+                                            .to_owned()
                                     })
                                     .clicked()
                                 {
                                     select = Some(layer.id);
+                                    if ctrl {
+                                        load_alpha = true;
+                                    }
                                 }
                                 if let Some(m) = &mut layer.mask {
                                     let mut icon = egui::RichText::new("◑");
@@ -2292,6 +2487,9 @@ Click: edit the layer's pixels",
                         if let Some(id) = select {
                             doc.select(id);
                             self.mask_target = false;
+                            if load_alpha {
+                                action = Some(LayerAction::AlphaToSelection);
+                            }
                         }
                         if let Some(id) = select_mask {
                             doc.select(id);
@@ -2356,7 +2554,8 @@ Click: edit the layer's pixels",
                             target: &mut self.mask_target,
                             overlay: &mut self.show_mask_overlay,
                             has_selection,
-                            has_clipboard: self.clipboard.is_some(),
+                            // Die Zwischenablage des Systems kann auch etwas haben
+                            has_clipboard: true,
                         };
                         changed |= properties_ui(ui, doc, &mut action, &mut mask_ui);
                     });
@@ -2472,6 +2671,8 @@ Click: edit the layer's pixels",
         self.refresh_display();
         self.refresh_ants();
         let overlay = self.refresh_mask_display();
+        let frame = self.frame_overlay();
+        let frame_cursor = self.cursor.and_then(|p| self.frame_cursor(p));
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
@@ -2503,11 +2704,14 @@ Click: edit the layer's pixels",
                     outline: tool.outline(),
                     ants: self.ants.as_ref().map(|(_, segs)| segs.as_slice()),
                     vector: self.vector_overlay(),
+                    frame,
                     brush,
                 };
                 let events = self.canvas.show(ui, view);
                 if events.hover.is_some() {
-                    if blocked {
+                    if let Some(icon) = frame_cursor {
+                        ui.ctx().set_cursor_icon(icon);
+                    } else if blocked {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                     } else if self.tools[self.active_tool].selects()
                         || self.tools[self.active_tool].edits_vector()
@@ -2945,6 +3149,16 @@ fn properties_ui(
                     r.depth().label()
                 ));
             }
+            if ui
+                .button("Select pixels")
+                .on_hover_text(
+                    "Selection from the layer's transparency (Ctrl+click the name)
+                     Shift: add, Alt: subtract",
+                )
+                .clicked()
+            {
+                *action = Some(LayerAction::AlphaToSelection);
+            }
             ui.weak("Brush, eraser and fill paint into this layer.");
         }
         LayerKind::Vector(shape) => {
@@ -2986,6 +3200,15 @@ fn properties_ui(
             changed |= params_ui(ui, ("gen", id), generator.params(), values);
             if generator.random() {
                 changed |= reroll(ui, seed);
+            }
+            if ui
+                .button("Select pixels")
+                .on_hover_text(
+                    "Selection from the layer's transparency – Shift: add, Alt: subtract",
+                )
+                .clicked()
+            {
+                *action = Some(LayerAction::AlphaToSelection);
             }
         }
         LayerKind::Effect {
@@ -3378,6 +3601,7 @@ impl eframe::App for EditorApp {
         self.handle_shortcuts(ctx);
         self.sync_render();
 
+        self.settle_frames();
         self.menu_bar(ctx);
         self.tool_panel(ctx);
         self.layer_panel(ctx);
@@ -3389,6 +3613,9 @@ impl eframe::App for EditorApp {
         self.export_window(ctx);
         self.rasterize_window(ctx);
         self.paste_window(ctx);
+        self.canvas_size_window(ctx);
+        self.image_size_window(ctx);
+        self.quick_search_window(ctx);
 
         // Bedienung abgeschlossen (Maus losgelassen) → ein Undo-Schritt
         if !ctx.input(|i| i.pointer.any_down()) {

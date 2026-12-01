@@ -10,31 +10,55 @@ use std::hash::Hasher;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+use crate::curves::{Curves, Gradient};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Num(f32),
     Choice(usize),
     Bool(bool),
     /// sRGB 0..1
     Color([f32; 4]),
+    /// Gradationskurven (RGB, Rot, Grün, Blau).
+    Curves(Curves),
+    /// Farbverlauf mit Stopps.
+    Gradient(Gradient),
 }
 
 impl Value {
     fn hash_into(&self, h: &mut impl Hasher) {
-        match *self {
-            Value::Num(v) => {
+        let points = |h: &mut dyn Hasher, pts: &[[f32; 2]]| {
+            h.write_usize(pts.len());
+            pts.iter().flatten().for_each(|v| h.write_u32(v.to_bits()));
+        };
+        match self {
+            Value::Curves(c) => {
+                h.write_u8(4);
+                for i in 0..4 {
+                    points(h, &c.channel(i).0);
+                }
+            }
+            Value::Gradient(g) => {
+                h.write_u8(5);
+                h.write_usize(g.0.len());
+                for s in &g.0 {
+                    h.write_u32(s.pos.to_bits());
+                    s.color.iter().for_each(|v| h.write_u32(v.to_bits()));
+                }
+            }
+            &Value::Num(v) => {
                 h.write_u8(0);
                 h.write_u32(v.to_bits());
             }
-            Value::Choice(i) => {
+            &Value::Choice(i) => {
                 h.write_u8(1);
                 h.write_usize(i);
             }
-            Value::Bool(b) => {
+            &Value::Bool(b) => {
                 h.write_u8(2);
                 h.write_u8(b as u8);
             }
-            Value::Color(c) => {
+            &Value::Color(c) => {
                 h.write_u8(3);
                 c.iter().for_each(|v| h.write_u32(v.to_bits()));
             }
@@ -57,6 +81,10 @@ pub enum Kind {
     Choice(&'static [&'static str]),
     Toggle,
     Color,
+    /// Kurveneditor.
+    Curves,
+    /// Verlaufseditor.
+    Gradient,
 }
 
 pub struct Param {
@@ -125,6 +153,26 @@ impl Param {
         }
     }
 
+    pub fn curves(key: &'static str, label: &'static str) -> Self {
+        Self {
+            key,
+            label,
+            kind: Kind::Curves,
+            default: Value::Curves(Curves::default()),
+            tip: None,
+        }
+    }
+
+    pub fn gradient(key: &'static str, label: &'static str, default: Gradient) -> Self {
+        Self {
+            key,
+            label,
+            kind: Kind::Gradient,
+            default: Value::Gradient(default),
+            tip: None,
+        }
+    }
+
     /// Nachkommastellen eines Schiebereglers.
     pub fn decimals(mut self, n: usize) -> Self {
         if let Kind::Slider { decimals, .. } = &mut self.kind {
@@ -162,7 +210,7 @@ impl Values {
         Self(
             params
                 .iter()
-                .map(|p| (p.key.to_owned(), p.default))
+                .map(|p| (p.key.to_owned(), p.default.clone()))
                 .collect(),
         )
     }
@@ -180,37 +228,50 @@ impl Values {
         out
     }
 
-    fn get(&self, key: &str) -> Value {
-        *self
-            .0
+    fn get(&self, key: &str) -> &Value {
+        self.0
             .get(key)
             .unwrap_or_else(|| panic!("Unknown setting {key}"))
     }
 
+    pub fn curves(&self, key: &str) -> &Curves {
+        match self.get(key) {
+            Value::Curves(c) => c,
+            other => panic!("{key} is not a curve: {other:?}"),
+        }
+    }
+
+    pub fn gradient(&self, key: &str) -> &Gradient {
+        match self.get(key) {
+            Value::Gradient(g) => g,
+            other => panic!("{key} is not a gradient: {other:?}"),
+        }
+    }
+
     pub fn num(&self, key: &str) -> f32 {
         match self.get(key) {
-            Value::Num(v) => v,
+            Value::Num(v) => *v,
             other => panic!("{key} is not a number: {other:?}"),
         }
     }
 
     pub fn choice(&self, key: &str) -> usize {
         match self.get(key) {
-            Value::Choice(v) => v,
+            Value::Choice(v) => *v,
             other => panic!("{key} is not a choice: {other:?}"),
         }
     }
 
     pub fn bool(&self, key: &str) -> bool {
         match self.get(key) {
-            Value::Bool(v) => v,
+            Value::Bool(v) => *v,
             other => panic!("{key} is not a toggle: {other:?}"),
         }
     }
 
     pub fn color(&self, key: &str) -> [f32; 4] {
         match self.get(key) {
-            Value::Color(v) => v,
+            Value::Color(v) => *v,
             other => panic!("{key} is not a color: {other:?}"),
         }
     }
@@ -282,6 +343,12 @@ pub fn params_ui(
                     }
                     (Kind::Toggle, Value::Bool(b)) => ui.checkbox(b, ""),
                     (Kind::Color, Value::Color(c)) => color_button(ui, c),
+                    (Kind::Curves, Value::Curves(c)) => {
+                        crate::editors::curves_editor(ui, (p.key, ui.id()), c)
+                    }
+                    (Kind::Gradient, Value::Gradient(g)) => {
+                        crate::editors::gradient_editor(ui, (p.key, ui.id()), g)
+                    }
                     _ => ui.label("(invalid)"),
                 };
                 changed |= response.changed();
