@@ -13,6 +13,7 @@ nicht-destruktiven Effekten und 8, 16 oder 32 Bit pro Kanal.
 | Projekte       | `zip`, `serde_json`| `.pixelwerk`-Datei |
 | Datei-Dialoge  | `rfd`              | Native Öffnen/Speichern-Dialoge pro Betriebssystem |
 | Zwischenablage | `arboard`          | Bilder mit anderen Programmen austauschen |
+| Formate        | `psd`, `resvg`, `icns`, `pcx`, `jxl-oxide` | Photoshop mit Ebenen, SVG, macOS-Icons, PCX, JPEG XL |
 | Priorität      | `thread-priority`  | Render-Threads mit niedriger Priorität |
 
 ## Bauen & Starten
@@ -40,7 +41,8 @@ src/
 ├── main.rs          Einstiegspunkt, Fenster-Setup
 ├── app.rs           Menüs, Werkzeuge, Ebenenpanel, Statusleiste, Dialoge, Shortcuts
 ├── app/             frame.rs (Transformieren, Freistellen, Größen-Dialoge),
-│                    clipboard.rs (Zwischenablage), search.rs (Schnellsuche)
+│                    clipboard.rs (Zwischenablage), search.rs (Schnellsuche),
+│                    shortcuts.rs (Tastenkürzel, shortcuts.txt)
 ├── canvas.rs        Bildanzeige als Textur, Zoom/Pan, Maus → Bildkoordinaten
 ├── document.rs      Geöffnetes Projekt: Ebenen, Auswahl, Undo-Logik
 ├── layers.rs        Ebenenbaum: Gruppen, Container, verschieben, löschen, duplizieren
@@ -58,8 +60,9 @@ src/
 ├── raster.rs        Pixelpuffer in 8/16/32 Bit, Umrechnung, Dithering, Anzeige
 ├── history.rs       Undo/Redo mit Speicherbudget, Kachel-Diffs
 ├── project.rs       Projektdatei .pixelwerk
-├── export.rs        Bilder laden, Ergebnis exportieren
-├── rng.rs           Reproduzierbarer Zufall (Seeds)
+├── export.rs        Bilder laden, Ergebnis exportieren (alle Formate, Bit-Tiefe, Qualität)
+├── formats.rs       Sonderformate: PSD lesen (Ebenen) und schreiben, SVG, ICNS, PCX, JPEG XL
+├── rng.rs           Reproduzierbarer Zufall (Rauschen, Körnung)
 └── tools/           Werkzeuge (Trait `Tool`): Verschieben, Freistellen, Pinsel, Radierer,
                      Füllen (mit Toleranz), Pipette, Rechteck, Ellipse, Lasso, Zauberstab,
                      Zeichenstift, Pfadauswahl
@@ -88,13 +91,20 @@ Ineinanderkopieren, Abdunkeln, Aufhellen, Addieren, Differenz).
   Neue Ebenen kommen in den Container, wenn er gewählt ist. Hoch/Runter (Strg+Bild↑/↓) schiebt eine Ebene samt Effekten in einen Container
   daneben hinein bzw. am Rand wieder heraus. Strg+Shift+G löst einen Container auf. Effekte über einem Container wirken auf sein
   Ergebnis.
-- Effekte mit Zufall (Körnung, Rauschen) haben einen **Seed**: gleiches Ergebnis bei jedem Rendern,
-  „Neu würfeln“ gibt neuen Zufall.
+- Rauschen und Körnung sehen bei jedem Rendern gleich aus; der Regler **Variation** gibt ein
+  anderes Muster mit demselben Charakter.
+- **Strg+J** dupliziert die Ebene; mit Auswahl nur den ausgewählten Teil, als neue Pixelebene
+  darüber (Deckkraft und Blendmodus bleiben).
 - Pinsel, Radierer und Füllen malen in die gewählte Bildebene; die Pipette nimmt die Farbe aus dem
   sichtbaren Gesamtbild.
 - Weitere Bilder kommen per Strg+I, „+ Bild…“ oder Drag & Drop als Ebene dazu (zentriert,
   in die Bit-Tiefe der Leinwand umgerechnet).
 - „Ebene → Auf eine Ebene reduzieren“ ersetzt den Stapel durch das Ergebnis.
+- **Drag & Drop im Ebenenpanel:** Ebene am Namen greifen und auf eine andere Zeile ziehen – eine
+  Linie zeigt, ob sie darüber oder darunter landet, ein Rahmen, dass sie in einen Container
+  kommt. Gruppenebenen nehmen ihre Effekte mit und landen nie mitten in einer anderen Gruppe;
+  ein einzelner Effekt wandert zur Gruppe darunter. Auf die Überschrift „Passes“ gezogen wird
+  eine Bild- oder Vektorebene zum Pass, Passes lassen sich ebenso zurückziehen.
 
 **Rendern** läuft im Hintergrund, die Oberfläche bleibt bedienbar. Jeder Schritt wird zwischengespeichert
 und nur neu berechnet, wenn sich seine Eingaben oder Einstellungen ändern: Deckkraft oder Modus ändern
@@ -168,8 +178,9 @@ keine gewählt ist.
   Shift fügt hinzu, Alt zieht ab. Innere Pfade sind Löcher.
 - „Convert to pixel layer“ rastert die Pfade; Pfade drehen und spiegeln sich mit dem Bild.
 
-**Passes** liegen in einem eigenen Bereich unter den Ebenen: Bild- und Vektorebenen, die nicht
-im Bild erscheinen. „⏷ To passes“ / „⏶ To layers“ verschieben sie. Ist ein Pass gewählt, zeigt
+**Passes** liegen in einem eigenen Bereich unter den Ebenen: Bild-, Vektor- und Generatorebenen,
+die nicht im Bild erscheinen. Generatoren bleiben dort einstellbar – sie werden wie überall live
+gerendert und zwischengespeichert, eine Pixelkopie ist nicht nötig. „⏷ To passes“ / „⏶ To layers“ verschieben sie. Ist ein Pass gewählt, zeigt
 die Leinwand nur ihn – man kann darauf malen bzw. Pfade bearbeiten. Eine neue Pixel- oder
 Vektorebene bei gewähltem Pass landet ebenfalls in den Passes.
 
@@ -206,15 +217,21 @@ wird. Sonst fügt Strg+V eine neue Pixelebene ein.
   aus einem anderen Programm (zentriert). Intern bleibt die volle Bit-Tiefe erhalten.
 - **Schnellsuche (Strg+F):** Befehle, Werkzeuge, Effekte und Generatoren tippen, mit ↑/↓
   wählen, Enter führt aus.
+- **Tastenkürzel** lassen sich für jeden Befehl der Schnellsuche vergeben (auch für jeden Effekt,
+  Generator und jedes Werkzeug): **Settings ▸ Keyboard shortcuts…** – Kürzel anklicken, neue
+  Tasten drücken; „+“ fügt ein weiteres hinzu, Doppelbelegungen sind markiert. Gespeichert wird in
+  `shortcuts.txt` im Einstellungsordner (Windows: `%APPDATA%\Pixelwerk\data`), eine Zeile pro
+  Befehl (`file.save = Ctrl+S`, mehrere mit Komma, leer = keins). Die Datei lässt sich auch von
+  Hand bearbeiten und mit „Reload file“ neu einlesen.
 - **Curves** (Effekt/Einstellungsebene): Kurven für RGB, Rot, Grün und Blau. Klick setzt einen
   Punkt, Ziehen verschiebt, Doppelklick oder aus dem Feld ziehen löscht.
 - **Verlauf (Generator „Gradient“):** linear oder radial, Start- und Endpunkt zieht man mit dem
   Verschieben-Werkzeug (V) direkt auf der Leinwand (Shift: 45°-Schritte) oder stellt sie in
   Prozent der Leinwand ein. **Repeat:** None (Endfarbe bleibt), Repeat (beginnt neu), Mirror
   (läuft hin und zurück).
-- **Verlaufseditor** im Generator „Gradient“ und im Effekt **Gradient Map** (Helligkeit →
+- **Verlaufseditor** im Generator „Gradient“ und im Effekt **Ramp** (Helligkeit →
   Verlaufsfarbe): Klick in den Balken setzt einen Stopp, Stopps ziehen, nach unten wegziehen
-  löscht; Farbe, Position und Umkehren darunter.
+  löscht; Farbe, Position und Umkehren darunter. Beide starten mit Schwarz → Weiß.
 
 ## Effekte
 
@@ -229,14 +246,18 @@ Jeder Effekt geht als Effektebene (wirkt auf die Ebene darunter) oder als Einste
   Threshold, Posterize, Tint, Grayscale, Invert.
 - **Blur:** Gauss, Box, Direction, Radial (Zoom) und Spin um eine Mitte, Lens (Bokeh-Scheibe);
   wahlweise nur Rot, Grün, Blau, Alpha, nur die Helligkeit oder nur die Farbe.
-- **Sharpen:** Sharpen (direkte Nachbarn), Unsharp Mask (Radius, Schwelle) und Clarity
-  (Mitteltonkontrast); RGB oder nur Helligkeit; negative Stärke weicht auf.
+- **Sharpen:** Sharpen (direkte Nachbarn) und Unsharp Mask (Radius, Schwelle); RGB oder nur
+  Helligkeit; negative Stärke weicht auf. Klarheit gibt es in Structure.
 - **Structure:** Structure (feine Details), Clarity (größere Formen, Mitteltöne) und Dehaze
   (Dunst entfernen oder hinzufügen).
 - **Optics:** Linsenfehler um eine optische Mitte – Bulge (Tonne/Kissen, optional bildfüllend),
   chromatische Aberration rot/cyan oder **spektral**, Unschärfe zum Rand, Vignette (Stärke,
   Größe, Weichheit).
-- **Weitere Filter:** Grain, Pixelate (Zellen hängen an der Leinwand). Filter rechnen in
+- **Grain:** Filmkorn wie in GlitchR – Menge, Korngröße, weich oder kantig, feinere Körner
+  dazwischen, grau oder farbig, am stärksten in den Mitteltönen (wie Film), gleichmäßig, in den
+  Tiefen oder in den Lichtern; Variation für ein anderes Muster.
+- **Curves:** die RGB-Kurve wirkt auf die Farben oder nur auf die Helligkeit; Stärke.
+- **Weitere Filter:** Pixelate (Zellen hängen an der Leinwand). Filter rechnen in
   linearem Licht mit vormultiplizierter Deckkraft – keine dunklen Säume an transparenten Kanten.
 - **Mit Pass:** Effekte können wie Masken auf einen **Pass verlinken** (Source + Kanal).
   **Displace** verschiebt Pixel nach dem Pass (50 % Grau bleibt, Weiß/Schwarz verschieben am
@@ -271,6 +292,25 @@ Jeder Effekt geht als Effektebene (wirkt auf die Ebene darunter) oder als Einste
 - Export als PNG/TIFF fragt nach der Bit-Tiefe (8/16 Bit) und Dithering; aus 32 Bit wahlweise
   mit eingerechnetem View Transform und Belichtung (so wie auf dem Bildschirm).
 
+## Dateiformate
+
+**Öffnen und als Ebene einfügen:** PNG, JPEG, GIF, BMP, TIFF, WebP, ICO, TGA, PNM (PPM/PGM/PBM/
+PAM), DDS, QOI, Farbfeld, OpenEXR, Radiance HDR, **Photoshop (PSD)**, **SVG/SVGZ**, macOS-Icons
+(ICNS), PCX und **JPEG XL**.
+
+- **PSD** mit 8 Bit öffnet mit allen Ebenen, Gruppen (als Container), Sichtbarkeit, Deckkraft und
+  den passenden Blendmodi; 16-Bit-PSD öffnet als Gesamtbild.
+- **SVG** fragt nach der Pixelgröße (kleine Icons starten bei 1024 px, als Ebene passend zur
+  Leinwand) und rendert scharf in dieser Größe.
+
+**Exportieren:** PNG (8/16 Bit), TIFF (8/16/32 Bit), OpenEXR (32 Bit), JPEG und AVIF (mit
+Qualität), WebP (verlustfrei), Photoshop (8/16 Bit, eine Ebene mit Transparenz), GIF, BMP, TGA,
+ICO (bis 256 px, größere Bilder werden verkleinert), ICNS (16–1024 px), PCX, PNM (8/16 Bit),
+QOI, Farbfeld und Radiance HDR.
+
+Noch nicht: HEIC und das Öffnen von AVIF (brauchen native Bibliotheken wie in Bildwerk) sowie
+Kamera-RAW.
+
 ## Undo
 
 Bis 100 Schritte bzw. 1 GiB. Ein ganzer Slider-Zug oder Pinselstrich ist ein Schritt.
@@ -279,8 +319,11 @@ Ebenenstapel, der sich die Pixel mit dem aktuellen Stand teilt und daher fast ni
 
 ## Projekte
 
+Vor dem Schließen, beim Öffnen einer anderen Datei und bei „Neu“ fragt Pixelwerk nach, wenn es
+ungespeicherte Änderungen gibt: Save, Don't save oder Cancel.
+
 Strg+S speichert ein `.pixelwerk`-Projekt: ein ZIP mit `project.json` (Leinwand, alle Ebenen,
-Einstellungen, Seeds) und den Bildebenen unter `images/` – 8/16 Bit als PNG, 32 Bit als OpenEXR,
+Einstellungen) und den Bildebenen unter `images/` – 8/16 Bit als PNG, 32 Bit als OpenEXR,
 jedes Bild nur einmal. Das Projekt ist damit vollständig, auch wenn die Originalbilder verschoben werden.
 Effekte, die eine Pixelwerk-Version nicht kennt, werden beim Laden übersprungen (mit Hinweis);
 neue Einstellungen bekommen ihren Standardwert.
@@ -288,6 +331,8 @@ neue Einstellungen bekommen ihren Standardwert.
 Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
 
 ## Bedienung
+
+Die Standardbelegung – alles änderbar unter Settings ▸ Keyboard shortcuts:
 
 | Aktion                        | Taste |
 |-------------------------------|-------|
@@ -297,7 +342,7 @@ Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
 | Projekt speichern / unter     | Strg+S / Strg+Shift+S |
 | Bild exportieren              | Strg+E |
 | Rückgängig / Wiederholen      | Strg+Z / Strg+Y oder Strg+Shift+Z |
-| Ebene duplizieren / löschen   | Strg+J / Entf |
+| Ebene duplizieren (mit Auswahl: nur der Teil) / löschen | Strg+J / Entf |
 | In Container packen / auflösen | Strg+G / Strg+Shift+G |
 | Ebene hoch / runter           | Strg+Bild↑ / Strg+Bild↓ |
 | Einpassen / 100 %             | Strg+0 / Strg+1 |
@@ -325,8 +370,9 @@ Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
   Pro-Pixel: `src.map_perceptual(|[r, g, b, a]| …)` bzw. `map_perceptual_xy` mit Position
   (dann `origin` addieren – `src` kann ein Ausschnitt sein); liest der Effekt Nachbarpixel,
   `margin()` überschreiben;
-  `imageops`: `map_raster!(src, img => imageops::…(img))`. Zufall über `rng::unit(rng::stream(seed, n), x, y)`.
-  `apply` muss bei gleichen Werten und gleichem Seed immer dasselbe liefern.
+  `imageops`: `map_raster!(src, img => imageops::…(img))`. Zufall über `rng::unit(rng::stream(seed, n), x, y)` mit
+  einem Seed aus den Werten (z. B. Regler „Variation“).
+  `apply` muss bei gleichen Werten immer dasselbe liefern.
 - **Neuer Generator** (`src/generators.rs`): `Generator` implementieren, in `GENERATORS` eintragen;
   `Raster::from_fn(w, h, depth, |x, y| [r, g, b, a])` erzeugt das Bild in jeder Bit-Tiefe.
 - **Neues Werkzeug** (`src/tools/`): `Tool` implementieren, in `default_tools()` eintragen. Die
@@ -339,5 +385,3 @@ Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
 ## Nächste Schritte
 
 - **Später:** Pfade nachziehen; Auswahl → Pfad
-- Ebenen im Panel per Drag & Drop verschieben
-- Warnung bei ungespeicherten Änderungen beim Schließen

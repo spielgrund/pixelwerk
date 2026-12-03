@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Key};
 
-use super::{EditorApp, LayerAction, MaskAction, CONTAINER_DEPTHS};
+use super::{EditorApp, LayerAction, MaskAction, SelectionEdit, CONTAINER_DEPTHS};
 use crate::effects::{self, Transform};
 use crate::generators;
 use crate::raster::BitDepth;
@@ -37,15 +37,28 @@ pub(super) enum Command {
     ActualSize,
     MaskOverlay,
     Performance,
+    QuickSearch,
+    Shortcuts,
+    ZoomIn,
+    ZoomOut,
+    /// Entf: mit Auswahl die Pixel löschen, sonst die Ebene.
+    DeleteKey,
+    FillForeground,
+    FillBackground,
+    SwapColors,
+    DefaultColors,
 }
 
 pub(super) struct Entry {
+    /// Stabiler Name für die Tastenkürzel (`file.save`), aus Gruppe und Name.
+    pub id: String,
     pub label: String,
     /// Gruppe, rechts angezeigt („Effect“, „Tool“ …).
     pub group: &'static str,
     /// Weitere Suchwörter.
     pub keywords: &'static str,
-    pub shortcut: &'static str,
+    /// Standard-Tastenkürzel, mehrere mit Komma („Ctrl+Y, Ctrl+Shift+Z“).
+    pub default_keys: String,
     pub command: Command,
 }
 
@@ -57,10 +70,11 @@ pub(super) struct QuickSearch {
 
 fn entry(group: &'static str, label: impl Into<String>, command: Command) -> Entry {
     Entry {
+        id: String::new(),
         label: label.into(),
         group,
         keywords: "",
-        shortcut: "",
+        default_keys: String::new(),
         command,
     }
 }
@@ -70,10 +84,28 @@ impl Entry {
         self.keywords = k;
         self
     }
-    fn short(mut self, s: &'static str) -> Self {
-        self.shortcut = s;
+    fn short(mut self, s: impl Into<String>) -> Self {
+        self.default_keys = s.into();
         self
     }
+    fn id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+}
+
+/// „Save as…“ → „save_as“, „Actual pixels (100 %)“ → „actual_pixels“.
+pub(super) fn slug(text: &str) -> String {
+    let text = text.split(" (").next().unwrap_or(text);
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_end_matches('_').to_owned()
 }
 
 /// Alles, was sich suchen lässt.
@@ -88,7 +120,7 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
             .keys("png jpeg exr")
             .short("Ctrl+E"),
         entry("Edit", "Undo", C::Undo).short("Ctrl+Z"),
-        entry("Edit", "Redo", C::Redo).short("Ctrl+Y"),
+        entry("Edit", "Redo", C::Redo).short("Ctrl+Y, Ctrl+Shift+Z"),
         entry("Edit", "Copy", C::Copy)
             .keys("clipboard")
             .short("Ctrl+C"),
@@ -98,6 +130,24 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
         entry("Edit", "Free transform", C::FreeTransform)
             .keys("move scale rotate resize layer")
             .short("Ctrl+T"),
+        entry("Edit", "Quick search", C::QuickSearch)
+            .keys("find command")
+            .short("Ctrl+F"),
+        entry("Edit", "Fill with foreground color", C::FillForeground)
+            .keys("selection")
+            .short("Alt+Backspace"),
+        entry("Edit", "Fill with background color", C::FillBackground)
+            .keys("selection")
+            .short("Ctrl+Backspace"),
+        entry("Edit", "Clear selection or delete layer", C::DeleteKey)
+            .keys("erase remove pixels")
+            .short("Delete"),
+        entry("Edit", "Swap colors", C::SwapColors)
+            .keys("foreground background")
+            .short("X"),
+        entry("Edit", "Default colors", C::DefaultColors)
+            .keys("black white foreground background")
+            .short("D"),
         entry("Image", "Image size…", C::ImageSize).keys("resize scale resample"),
         entry("Image", "Canvas size…", C::CanvasSize).keys("resize expand border"),
         entry("Image", "Crop to selection", C::CropToSelection).keys("trim cut"),
@@ -112,8 +162,11 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
         entry("View", "Actual pixels (100 %)", C::ActualSize)
             .keys("zoom")
             .short("Ctrl+1"),
+        entry("View", "Zoom in", C::ZoomIn).short("Ctrl+Plus, Ctrl+Equals"),
+        entry("View", "Zoom out", C::ZoomOut).short("Ctrl+Minus"),
         entry("View", "Red mask overlay", C::MaskOverlay).short("\\"),
         entry("Settings", "Performance…", C::Performance).keys("threads cores priority"),
+        entry("Settings", "Keyboard shortcuts…", C::Shortcuts).keys("keys hotkeys keymap"),
         entry(
             "Layer",
             "New pixel layer",
@@ -136,6 +189,18 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
         .short("Ctrl+I"),
         entry("Layer", "Duplicate layer", C::Layer(LayerAction::Duplicate)).short("Ctrl+J"),
         entry("Layer", "Delete layer", C::Layer(LayerAction::Delete)).keys("remove"),
+        entry(
+            "Layer",
+            "Move layer up",
+            C::Layer(LayerAction::Move { up: true }),
+        )
+        .short("Ctrl+PageUp"),
+        entry(
+            "Layer",
+            "Move layer down",
+            C::Layer(LayerAction::Move { up: false }),
+        )
+        .short("Ctrl+PageDown"),
         entry("Layer", "Flatten image", C::Layer(LayerAction::Flatten)).keys("merge reduce"),
         entry("Layer", "Ungroup container", C::Layer(LayerAction::Ungroup)).short("Ctrl+Shift+G"),
         entry("Layer", "Move to passes", C::Layer(LayerAction::ToPasses)),
@@ -206,7 +271,8 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
                 format!("Group into {}", name.to_lowercase()),
                 C::Layer(LayerAction::GroupInto(depth)),
             )
-            .keys("container"),
+            .keys("container")
+            .short(if depth.is_none() { "Ctrl+G" } else { "" }),
         );
     }
     for t in effects::TRANSFORMS {
@@ -237,7 +303,8 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
                 format!("{} (adjustment)", e.name()),
                 C::Layer(LayerAction::AddAdjustment(e)),
             )
-            .keys("adjustment layer"),
+            .keys("adjustment layer")
+            .id(format!("adjustment.{}", slug(e.name()))),
         );
     }
     for &g in generators::GENERATORS {
@@ -250,8 +317,17 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
             .keys("fill create"),
         );
     }
-    for (i, (name, _)) in tools.iter().enumerate() {
-        v.push(entry("Tool", name.clone(), C::Tool(i)).keys("tool"));
+    for (i, (name, key)) in tools.iter().enumerate() {
+        v.push(
+            entry("Tool", name.clone(), C::Tool(i))
+                .keys("tool")
+                .short(key.to_string()),
+        );
+    }
+    for e in &mut v {
+        if e.id.is_empty() {
+            e.id = format!("{}.{}", slug(e.group), slug(&e.label));
+        }
     }
     v
 }
@@ -297,6 +373,7 @@ impl EditorApp {
             .map(|t| (t.name().to_owned(), t.key()))
             .collect();
         let all = entries(&tools);
+        let keymap = self.keymap.clone();
         let mut hits: Vec<(i32, &Entry)> = all
             .iter()
             .filter_map(|e| score(e, &qs.query).map(|s| (s, e)))
@@ -349,10 +426,13 @@ impl EditorApp {
                     let r = ui.add(
                         egui::Button::new(&e.label)
                             .selected(i == qs.selected)
-                            .shortcut_text(if e.shortcut.is_empty() {
-                                e.group.to_owned()
-                            } else {
-                                format!("{}   {}", e.shortcut, e.group)
+                            .shortcut_text({
+                                let keys = keymap.text(&e.id);
+                                if keys.is_empty() {
+                                    e.group.to_owned()
+                                } else {
+                                    format!("{keys}   {}", e.group)
+                                }
                             })
                             .min_size(egui::vec2(ui.available_width(), 22.0)),
                     );
@@ -404,6 +484,21 @@ impl EditorApp {
             C::ActualSize => self.canvas.set_zoom(1.0),
             C::MaskOverlay => self.show_mask_overlay = !self.show_mask_overlay,
             C::Performance => self.performance_dialog = Some(self.performance),
+            C::QuickSearch => self.open_quick_search(),
+            C::Shortcuts => self.open_shortcut_editor(),
+            C::ZoomIn => self.canvas.step_zoom(true),
+            C::ZoomOut => self.canvas.step_zoom(false),
+            C::DeleteKey => {
+                if self.doc.as_ref().is_some_and(|d| d.selection().is_some()) {
+                    self.edit_selection(SelectionEdit::Clear);
+                } else {
+                    self.run_action(LayerAction::Delete);
+                }
+            }
+            C::FillForeground => self.edit_selection(SelectionEdit::FillForeground),
+            C::FillBackground => self.edit_selection(SelectionEdit::FillBackground),
+            C::SwapColors => self.tool_state.swap_colors(),
+            C::DefaultColors => self.tool_state.default_colors(),
         }
     }
 }

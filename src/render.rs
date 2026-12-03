@@ -247,14 +247,13 @@ impl Renderer {
         let LayerKind::Effect {
             effect,
             values,
-            seed,
             link,
             ..
         } = &layer.kind
         else {
             return input;
         };
-        let (effect, seed) = (*effect, *seed);
+        let effect = *effect;
         let (w, h) = input.dimensions();
         // Verlinkter Pass als zweite Eingabe (der Cache schneidet ihn wie das Bild zu)
         let link = link.filter(|_| effect.uses_pass());
@@ -263,7 +262,6 @@ impl Renderer {
         let key = hash_of(|h| {
             h.write(effect.id().as_bytes());
             values.hash_into(h);
-            h.write_u64(seed);
             channel.hash(h);
             pass.is_some().hash(h);
         });
@@ -278,10 +276,10 @@ impl Renderer {
             match (i.get(1), channel) {
                 (Some(p), Some(ch)) => {
                     let values_of_pass = crate::mask::channel_values(p, ch);
-                    effect.apply_with_pass(i[0], Some(&values_of_pass), values, seed, at)
+                    effect.apply_with_pass(i[0], Some(&values_of_pass), values, at)
                 }
-                _ if effect.uses_pass() => effect.apply_with_pass(i[0], None, values, seed, at),
-                _ => effect.apply(i[0], values, seed, at),
+                _ if effect.uses_pass() => effect.apply_with_pass(i[0], None, values, at),
+                _ => effect.apply(i[0], values, at),
             }
         });
         if !own_blend {
@@ -349,8 +347,31 @@ impl Renderer {
         match &pass.kind {
             LayerKind::Image(raster) => Some(self.image_source(id, raster, depth, pass.tone)),
             LayerKind::Vector(shape) => Some(self.vector_source(id, shape, w, h, depth)),
+            LayerKind::Generator { generator, values } => {
+                Some(self.generator_source(id, *generator, values, w, h, depth))
+            }
             _ => None,
         }
+    }
+
+    /// Bild einer Generatorebene (live gerendert, gecacht wie alles andere).
+    fn generator_source(
+        &mut self,
+        id: LayerId,
+        generator: &'static dyn crate::generators::Generator,
+        values: &crate::params::Values,
+        w: u32,
+        h: u32,
+        depth: BitDepth,
+    ) -> Arc<Raster> {
+        let key = hash_of(|hs| {
+            hs.write(generator.id().as_bytes());
+            (w, h, depth).hash(hs);
+            values.hash_into(hs);
+        });
+        self.cached(id, Stage::Source, vec![], key, 0, |_, _| {
+            generator.generate(w, h, depth, values)
+        })
     }
 
     /// Gefüllte Pfade einer Vektorebene.
@@ -436,21 +457,8 @@ impl Renderer {
             // Das Bild der Gruppe
             let mut picture = match &head.kind {
                 LayerKind::Image(raster) => self.image_source(head.id, raster, depth, head.tone),
-                LayerKind::Generator {
-                    generator,
-                    values,
-                    seed,
-                } => {
-                    let (generator, seed) = (*generator, *seed);
-                    let key = hash_of(|hs| {
-                        hs.write(generator.id().as_bytes());
-                        (w, h, depth).hash(hs);
-                        values.hash_into(hs);
-                        hs.write_u64(seed);
-                    });
-                    self.cached(head.id, Stage::Source, vec![], key, 0, |_, _| {
-                        generator.generate(w, h, depth, values, seed)
-                    })
+                LayerKind::Generator { generator, values } => {
+                    self.generator_source(head.id, *generator, values, w, h, depth)
                 }
                 LayerKind::Container(c) => self.container(head.id, c, head.tone, w, h, depth),
                 LayerKind::Vector(shape) => self.vector_source(head.id, shape, w, h, depth),

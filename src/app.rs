@@ -3,6 +3,9 @@
 mod clipboard;
 mod frame;
 mod search;
+mod shortcuts;
+mod svg;
+mod unsaved;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,13 +21,12 @@ use crate::effects::{self, Effect};
 use crate::export::{self, ExportOptions};
 use crate::generators::{self, Generator};
 use crate::geometry;
-use crate::layers::{self, Layer, LayerId, LayerKind, StackState};
+use crate::layers::{self, DropAt, Layer, LayerId, LayerKind, StackState};
 use crate::mask::{self, Channel, Mask, PassLink};
 use crate::params::{self, params_ui};
 use crate::project;
 use crate::raster::{BitDepth, Raster, Region, ViewTransform};
 use crate::render::{Delta, Performance, RenderWorker, Renderer};
-use crate::rng;
 use crate::selection::{self, gray_of, Combine, Edit, Modify};
 use crate::tools::{self, Opt, Point, Tool, ToolResult, ToolState, VectorKey};
 use crate::vector::VectorShape;
@@ -32,6 +34,9 @@ use crate::vector::VectorShape;
 use clipboard::{Clip, SystemClipboard};
 use frame::{BoundsCache, CanvasSizeDialog, CropSession, ImageSizeDialog, TransformSession};
 use search::QuickSearch;
+use shortcuts::{Keymap, ShortcutEditor};
+use svg::SvgDialog;
+use unsaved::Pending;
 
 /// Was mit dem Ebenenstapel passieren soll (aus Menüs, Panel oder Tastatur).
 #[derive(Clone, Copy)]
@@ -166,6 +171,8 @@ struct ExportDialog {
     dither: bool,
     /// 32-bit → 8/16-bit: bake exposure and view transform in.
     bake_view: bool,
+    /// JPEG/AVIF quality (`None`: the format has none).
+    quality: Option<u8>,
 }
 
 /// Why the selected layer can't be painted on.
@@ -274,6 +281,16 @@ pub struct EditorApp {
     canvas_size_dialog: Option<CanvasSizeDialog>,
     image_size_dialog: Option<ImageSizeDialog>,
     quick_search: Option<QuickSearch>,
+    /// Tastenkürzel aller Befehle (`shortcuts.txt`).
+    keymap: Arc<Keymap>,
+    shortcut_editor: Option<ShortcutEditor>,
+    /// Ungespeicherte Änderungen: nachfragen, bevor diese Aktion sie verwirft.
+    unsaved_prompt: Option<Pending>,
+    /// SVG: erst die Pixelgröße wählen.
+    svg_dialog: Option<SvgDialog>,
+    /// Fenster nach der Nachfrage wirklich schließen.
+    close_now: bool,
+    allow_close: bool,
 
     new_dialog: Option<NewImageDialog>,
     export_dialog: Option<ExportDialog>,
@@ -341,6 +358,12 @@ impl EditorApp {
             canvas_size_dialog: None,
             image_size_dialog: None,
             quick_search: None,
+            keymap: Arc::default(),
+            shortcut_editor: None,
+            unsaved_prompt: None,
+            svg_dialog: None,
+            close_now: false,
+            allow_close: false,
             new_dialog: None,
             export_dialog: None,
             rasterize_dialog: None,
@@ -349,6 +372,7 @@ impl EditorApp {
             cursor: None,
             window_title: String::new(),
         };
+        app.load_shortcuts();
         match initial_file {
             Some(path) => app.open_path(&path),
             None => app.set_document(blank_document(800, 600, BitDepth::U8, 0)),
@@ -370,6 +394,10 @@ impl EditorApp {
     }
 
     fn open_path(&mut self, path: &Path) {
+        if crate::formats::is_svg(path) {
+            self.request_svg(path, false);
+            return;
+        }
         match Document::open(path) {
             Ok((doc, warnings)) => {
                 self.status = format!("Opened: {} ({})", path.display(), doc.depth().label());
@@ -382,7 +410,7 @@ impl EditorApp {
         }
     }
 
-    fn open_dialog(&mut self) {
+    fn open_dialog_now(&mut self) {
         let mut all: Vec<&str> = export::IMAGE_EXTENSIONS.to_vec();
         all.push(project::EXTENSION);
         if let Some(path) = rfd::FileDialog::new()
@@ -435,8 +463,16 @@ impl EditorApp {
         if path.extension().is_none() {
             path.set_extension(if depth == BitDepth::F32 { "exr" } else { "png" });
         }
-        let depths = export::format_of(&path).map_or(&[][..], export::depths_for);
-        if depths.len() > 1 || (depth == BitDepth::F32 && !depths.contains(&BitDepth::F32)) {
+        let depths = export::depths_for_path(&path);
+        if depths.is_empty() {
+            self.status = format!("Unknown file format: {}", path.display());
+            return;
+        }
+        let quality = export::has_quality(&path).then_some(90);
+        if depths.len() > 1
+            || quality.is_some()
+            || (depth == BitDepth::F32 && !depths.contains(&BitDepth::F32))
+        {
             // Choose bit depth (and how to bring 32-bit down) before writing
             let best = depths
                 .iter()
@@ -450,6 +486,7 @@ impl EditorApp {
                 depth: best,
                 dither: true,
                 bake_view: true,
+                quality,
             });
             return;
         }
@@ -543,6 +580,10 @@ impl EditorApp {
 
     /// Bild als neue Ebene einfügen (zentriert, in die Bit-Tiefe seiner Liste umgerechnet).
     fn add_image_layer(&mut self, path: &Path) {
+        if self.doc.is_some() && crate::formats::is_svg(path) {
+            self.request_svg(path, true);
+            return;
+        }
         let Some(doc) = &mut self.doc else {
             self.open_path(path);
             return;
@@ -617,7 +658,8 @@ impl EditorApp {
                         self.status =
                             "Moved to the passes – not shown, masks can link to it".to_owned();
                     } else {
-                        self.status = "Only image and vector layers can become passes".to_owned();
+                        self.status =
+                            "Only image, vector and generator layers can become passes".to_owned();
                     }
                 }
                 return;
@@ -731,6 +773,20 @@ impl EditorApp {
                     }
                 } else {
                     self.status = "Select a container to ungroup it".to_owned();
+                }
+            }
+            LayerAction::Duplicate if doc.selection().is_some() => {
+                // Mit Auswahl: nur der ausgewählte Teil als neue Pixelebene
+                match duplicate_selected_part(doc, id) {
+                    Some(copy) => {
+                        doc.select(copy);
+                        self.status = "Selected part copied to a new layer".to_owned();
+                    }
+                    None => {
+                        self.status =
+                            "Effects and containers have no pixels to copy – deselect (Ctrl+D) to duplicate the whole layer"
+                                .to_owned()
+                    }
                 }
             }
             LayerAction::Duplicate => {
@@ -911,87 +967,10 @@ impl EditorApp {
     // --- Eingaben -----------------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let cmd = Modifiers::COMMAND; // Strg unter Windows/Linux, ⌘ unter macOS
-        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        if self.recording_shortcut() {
+            return;
+        }
         let pressed = |m, k| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-
-        // Varianten mit Shift zuerst prüfen, da egui Shift sonst ignoriert.
-        if pressed(cmd_shift, Key::S) {
-            self.save_project(true);
-        } else if pressed(cmd, Key::S) {
-            self.save_project(false);
-        }
-        if pressed(cmd_shift, Key::Z) || pressed(cmd, Key::Y) {
-            self.redo();
-        } else if pressed(cmd, Key::Z) {
-            self.undo();
-        }
-        if pressed(cmd, Key::O) {
-            self.open_dialog();
-        }
-        if pressed(cmd_shift, Key::N) {
-            self.run_action(LayerAction::AddPixelLayer);
-        } else if pressed(cmd, Key::N) {
-            self.open_new_dialog();
-        }
-        if pressed(cmd_shift, Key::I) {
-            self.inverse_selection();
-        } else if pressed(cmd, Key::I) {
-            self.run_action(LayerAction::AddImage);
-        }
-        if pressed(cmd, Key::A) {
-            self.select_all();
-        }
-        if !ctx.wants_keyboard_input() {
-            if pressed(cmd, Key::C) {
-                self.copy();
-            }
-            if pressed(cmd, Key::V) {
-                self.paste();
-            }
-            if pressed(cmd, Key::Enter) {
-                self.vector_to_selection();
-            }
-        }
-        if pressed(cmd, Key::D) {
-            self.deselect();
-        }
-        if pressed(cmd, Key::T) {
-            self.start_free_transform();
-        }
-        if pressed(cmd, Key::F) {
-            self.open_quick_search();
-        }
-        if pressed(cmd, Key::E) {
-            self.export();
-        }
-        if pressed(cmd_shift, Key::G) {
-            self.run_action(LayerAction::Ungroup);
-        } else if pressed(cmd, Key::G) {
-            self.run_action(LayerAction::GroupInto(None));
-        }
-        if pressed(cmd, Key::J) {
-            self.run_action(LayerAction::Duplicate);
-        }
-        if pressed(cmd, Key::PageUp) {
-            self.run_action(LayerAction::Move { up: true });
-        }
-        if pressed(cmd, Key::PageDown) {
-            self.run_action(LayerAction::Move { up: false });
-        }
-        if pressed(cmd, Key::Num0) {
-            self.canvas.request_fit();
-        }
-        if pressed(cmd, Key::Num1) {
-            self.canvas.set_zoom(1.0);
-        }
-        if pressed(cmd, Key::Plus) || pressed(cmd, Key::Equals) {
-            self.canvas.step_zoom(true);
-        }
-        if pressed(cmd, Key::Minus) {
-            self.canvas.step_zoom(false);
-        }
-
         // Nur, wenn kein Textfeld aktiv ist
         if !ctx.wants_keyboard_input() {
             // Transformieren / Freistellen: Enter übernimmt, Esc verwirft
@@ -1017,36 +996,9 @@ impl EditorApp {
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete));
                 }
             }
-            if pressed(Modifiers::NONE, Key::Delete) {
-                // Mit Auswahl: ausgewählte Pixel löschen, sonst die Ebene
-                if self.doc.as_ref().is_some_and(|d| d.selection().is_some()) {
-                    self.edit_selection(SelectionEdit::Clear);
-                } else {
-                    self.run_action(LayerAction::Delete);
-                }
-            }
-            if pressed(Modifiers::ALT, Key::Backspace) {
-                self.edit_selection(SelectionEdit::FillForeground);
-            }
-            if pressed(cmd, Key::Backspace) {
-                self.edit_selection(SelectionEdit::FillBackground);
-            }
-            if pressed(Modifiers::NONE, Key::X) {
-                self.tool_state.swap_colors();
-            }
-            if pressed(Modifiers::NONE, Key::D) {
-                self.tool_state.default_colors();
-            }
-            for idx in 0..self.tools.len() {
-                let letter = self.tools[idx].key().to_string();
-                if Key::from_name(&letter).is_some_and(|key| pressed(Modifiers::NONE, key)) {
-                    self.active_tool = idx;
-                }
-            }
-            if pressed(Modifiers::NONE, Key::Backslash) {
-                self.show_mask_overlay = !self.show_mask_overlay;
-            }
         }
+        // Alles andere ist frei belegbar (Settings ▸ Keyboard shortcuts, shortcuts.txt)
+        self.run_shortcuts(ctx);
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -1061,8 +1013,10 @@ impl EditorApp {
             // Ohne Dokument oder bei einem Projekt: öffnen; sonst als Ebene einfügen
             if !project::is_project(&path) && !export::is_image(&path) {
                 self.status = format!("Not a supported image or project: {}", path.display());
-            } else if self.doc.is_none() || project::is_project(&path) {
+            } else if self.doc.is_none() {
                 self.open_path(&path);
+            } else if project::is_project(&path) {
+                self.request_open(path);
             } else {
                 self.add_image_layer(&path);
             }
@@ -1191,13 +1145,8 @@ impl EditorApp {
         let depth = doc.state().depth_of(id);
         doc.apply(|s| {
             if let Some(layer) = s.layer_mut(id) {
-                if let LayerKind::Generator {
-                    generator,
-                    values,
-                    seed,
-                } = &layer.kind
-                {
-                    let image = generator.generate(w, h, depth, values, *seed);
+                if let LayerKind::Generator { generator, values } = &layer.kind {
+                    let image = generator.generate(w, h, depth, values);
                     layer.kind = LayerKind::Image(Arc::new(image));
                 } else if let LayerKind::Vector(shape) = &layer.kind {
                     let image = shape.render(w, h, depth);
@@ -1340,18 +1289,7 @@ impl EditorApp {
             return;
         };
         let (w, h) = doc.size();
-        let depth = doc.state().depth_of(id);
-        let pixels = match doc.state().layer(id).map(|l| &l.kind) {
-            Some(LayerKind::Image(r)) => Some((**r).clone()),
-            Some(LayerKind::Vector(shape)) => Some(shape.render(w, h, depth)),
-            Some(LayerKind::Generator {
-                generator,
-                values,
-                seed,
-            }) => Some(generator.generate(w, h, depth, values, *seed)),
-            _ => None,
-        };
-        let Some(pixels) = pixels else {
+        let Some(pixels) = own_pixels(doc, id) else {
             self.status = "Effects and containers have no pixels of their own".to_owned();
             return;
         };
@@ -1397,20 +1335,9 @@ impl EditorApp {
             return;
         };
         let (w, h) = doc.size();
-        let depth = doc.state().depth_of(id);
-        let pixels = match (&layer.mask, &layer.kind) {
-            (Some(m), _) if on_mask => Some((*m.map).clone()),
-            (_, LayerKind::Image(r)) => Some((**r).clone()),
-            (_, LayerKind::Vector(shape)) => Some(shape.render(w, h, depth)),
-            (
-                _,
-                LayerKind::Generator {
-                    generator,
-                    values,
-                    seed,
-                },
-            ) => Some(generator.generate(w, h, depth, values, *seed)),
-            _ => None,
+        let pixels = match &layer.mask {
+            Some(m) if on_mask => Some((*m.map).clone()),
+            _ => own_pixels(doc, id),
         };
         let Some(mut pixels) = pixels else {
             self.status = "Effects and containers have no pixels to copy".to_owned();
@@ -1722,7 +1649,7 @@ impl EditorApp {
         }
     }
 
-    fn open_new_dialog(&mut self) {
+    fn open_new_dialog_now(&mut self) {
         let depth = self.doc.as_ref().map_or(BitDepth::U8, Document::depth);
         self.new_dialog = Some(NewImageDialog {
             width: 800,
@@ -1736,20 +1663,31 @@ impl EditorApp {
 
     fn menu_bar(&mut self, ctx: &egui::Context) {
         let mut action = None;
+        let keys = self.keymap.clone();
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 let has_doc = self.doc.is_some();
                 ui.menu_button("File", |ui| {
-                    if ui.button("New…").clicked() {
+                    if ui
+                        .add(egui::Button::new("New…").shortcut_text(keys.text("file.new_image")))
+                        .clicked()
+                    {
                         self.open_new_dialog();
                         ui.close_menu();
                     }
-                    if ui.button("Open…").clicked() {
+                    if ui
+                        .add(egui::Button::new("Open…").shortcut_text(keys.text("file.open")))
+                        .clicked()
+                    {
                         ui.close_menu();
                         self.open_dialog();
                     }
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("Add image as layer…"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Add image as layer…")
+                                .shortcut_text(keys.text("layer.add_image_as_layer")),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
@@ -1757,21 +1695,32 @@ impl EditorApp {
                     }
                     ui.separator();
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("Save project"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Save project").shortcut_text(keys.text("file.save")),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
                         self.save_project(false);
                     }
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("Save project as…"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Save project as…")
+                                .shortcut_text(keys.text("file.save_as")),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
                         self.save_project(true);
                     }
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("Export image…"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Export image…")
+                                .shortcut_text(keys.text("file.export")),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
@@ -1789,14 +1738,20 @@ impl EditorApp {
                         .as_ref()
                         .map_or((false, false), |d| (d.can_undo(), d.can_redo()));
                     if ui
-                        .add_enabled(can_undo, egui::Button::new("Undo"))
+                        .add_enabled(
+                            can_undo,
+                            egui::Button::new("Undo").shortcut_text(keys.text("edit.undo")),
+                        )
                         .clicked()
                     {
                         self.undo();
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(can_redo, egui::Button::new("Redo"))
+                        .add_enabled(
+                            can_redo,
+                            egui::Button::new("Redo").shortcut_text(keys.text("edit.redo")),
+                        )
                         .clicked()
                     {
                         self.redo();
@@ -1806,7 +1761,8 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            egui::Button::new("Free transform").shortcut_text("Ctrl+T"),
+                            egui::Button::new("Free transform")
+                                .shortcut_text(keys.text("edit.free_transform")),
                         )
                         .on_hover_text("Move, scale and rotate the selected layer (or its mask)")
                         .clicked()
@@ -1815,10 +1771,11 @@ impl EditorApp {
                         self.start_free_transform();
                     }
                     if ui
-                        .button("Quick search…")
-                        .on_hover_text(
-                            "Find commands, tools, effects and generators by name (Ctrl+F)",
+                        .add(
+                            egui::Button::new("Quick search…")
+                                .shortcut_text(keys.text("edit.quick_search")),
                         )
+                        .on_hover_text("Find commands, tools, effects and generators by name")
                         .clicked()
                     {
                         ui.close_menu();
@@ -1826,7 +1783,10 @@ impl EditorApp {
                     }
                     ui.separator();
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("Copy").shortcut_text("Ctrl+C"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Copy").shortcut_text(keys.text("edit.copy")),
+                        )
                         .on_hover_text(
                             "Pixels of the selected layer (or its mask) – within the selection",
                         )
@@ -1836,7 +1796,10 @@ impl EditorApp {
                         self.copy();
                     }
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("Paste").shortcut_text("Ctrl+V"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Paste").shortcut_text(keys.text("edit.paste")),
+                        )
                         .on_hover_text("As a new layer – or into the mask while painting on it")
                         .clicked()
                     {
@@ -1845,23 +1808,27 @@ impl EditorApp {
                     }
                     ui.separator();
                     let has_selection = self.doc.as_ref().is_some_and(|d| d.selection().is_some());
-                    for (label, keys, what) in [
+                    for (label, id, what) in [
                         (
                             "Fill with foreground color",
-                            "Alt+Backspace",
+                            "edit.fill_with_foreground_color",
                             SelectionEdit::FillForeground,
                         ),
                         (
                             "Fill with background color",
-                            "Ctrl+Backspace",
+                            "edit.fill_with_background_color",
                             SelectionEdit::FillBackground,
                         ),
-                        ("Clear", "Del", SelectionEdit::Clear),
+                        (
+                            "Clear",
+                            "edit.clear_selection_or_delete_layer",
+                            SelectionEdit::Clear,
+                        ),
                     ] {
                         if ui
                             .add_enabled(
                                 has_selection,
-                                egui::Button::new(label).shortcut_text(keys),
+                                egui::Button::new(label).shortcut_text(keys.text(id)),
                             )
                             .on_disabled_hover_text("Needs a selection")
                             .clicked()
@@ -1875,7 +1842,10 @@ impl EditorApp {
                 ui.menu_button("Select", |ui| {
                     let has_selection = self.doc.as_ref().is_some_and(|d| d.selection().is_some());
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("All").shortcut_text("Ctrl+A"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("All").shortcut_text(keys.text("select.select_all")),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
@@ -1884,7 +1854,8 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             has_selection,
-                            egui::Button::new("Deselect").shortcut_text("Ctrl+D"),
+                            egui::Button::new("Deselect")
+                                .shortcut_text(keys.text("select.deselect")),
                         )
                         .clicked()
                     {
@@ -1894,7 +1865,8 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            egui::Button::new("Inverse").shortcut_text("Ctrl+Shift+I"),
+                            egui::Button::new("Inverse")
+                                .shortcut_text(keys.text("select.inverse_selection")),
                         )
                         .clicked()
                     {
@@ -1932,7 +1904,8 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             self.selected_vector().is_some(),
-                            egui::Button::new("From vector paths").shortcut_text("Ctrl+Enter"),
+                            egui::Button::new("From vector paths")
+                                .shortcut_text(keys.text("layer.selection_from_vector_paths")),
                         )
                         .clicked()
                     {
@@ -1940,7 +1913,12 @@ impl EditorApp {
                         self.vector_to_selection();
                     }
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("From layer transparency"))
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("From layer transparency").shortcut_text(
+                                keys.text("select.selection_from_layer_transparency"),
+                            ),
+                        )
                         .on_hover_text(
                             "Select the visible pixels of the selected layer
                              (Ctrl+click the layer name; Shift: add, Alt: subtract)",
@@ -2017,13 +1995,22 @@ impl EditorApp {
                 ui.menu_button("Layer", |ui| {
                     layer_add_menus(ui, &mut action);
                     ui.separator();
-                    for (label, a) in [
-                        ("Duplicate", LayerAction::Duplicate),
-                        ("Delete", LayerAction::Delete),
-                        ("Move up", LayerAction::Move { up: true }),
-                        ("Move down", LayerAction::Move { up: false }),
+                    for (label, id, a) in [
+                        ("Duplicate", "layer.duplicate_layer", LayerAction::Duplicate),
+                        ("Delete", "layer.delete_layer", LayerAction::Delete),
+                        (
+                            "Move up",
+                            "layer.move_layer_up",
+                            LayerAction::Move { up: true },
+                        ),
+                        (
+                            "Move down",
+                            "layer.move_layer_down",
+                            LayerAction::Move { up: false },
+                        ),
                     ] {
-                        if ui.add_enabled(has_doc, egui::Button::new(label)).clicked() {
+                        let button = egui::Button::new(label).shortcut_text(keys.text(id));
+                        if ui.add_enabled(has_doc, button).clicked() {
                             action = Some(a);
                             ui.close_menu();
                         }
@@ -2044,8 +2031,11 @@ impl EditorApp {
                     ui.menu_button("Group into container", |ui| {
                         for depth in CONTAINER_DEPTHS {
                             let label = container_depth_label(depth);
-                            let button = egui::Button::new(label)
-                                .shortcut_text(if depth.is_none() { "Ctrl+G" } else { "" });
+                            let id = format!(
+                                "layer.group_into_{}",
+                                search::slug(&layers::container_name(depth))
+                            );
+                            let button = egui::Button::new(label).shortcut_text(keys.text(&id));
                             if ui.add_enabled(has_doc, button).clicked() {
                                 action = Some(LayerAction::GroupInto(depth));
                                 ui.close_menu();
@@ -2060,7 +2050,8 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             is_container,
-                            egui::Button::new("Ungroup container").shortcut_text("Ctrl+Shift+G"),
+                            egui::Button::new("Ungroup container")
+                                .shortcut_text(keys.text("layer.ungroup_container")),
                         )
                         .clicked()
                     {
@@ -2096,26 +2087,37 @@ impl EditorApp {
                 });
 
                 ui.menu_button("View", |ui| {
-                    if ui.button("Fit to window").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Fit to window")
+                                .shortcut_text(keys.text("view.fit_on_screen")),
+                        )
+                        .clicked()
+                    {
                         self.canvas.request_fit();
                         ui.close_menu();
                     }
                     if ui
-                        .add(egui::Button::new("100 %").shortcut_text("Ctrl+1"))
+                        .add(
+                            egui::Button::new("100 %")
+                                .shortcut_text(keys.text("view.actual_pixels")),
+                        )
                         .clicked()
                     {
                         self.canvas.set_zoom(1.0);
                         ui.close_menu();
                     }
                     if ui
-                        .add(egui::Button::new("Zoom in").shortcut_text("Ctrl+Plus"))
+                        .add(egui::Button::new("Zoom in").shortcut_text(keys.text("view.zoom_in")))
                         .clicked()
                     {
                         self.canvas.step_zoom(true);
                         ui.close_menu();
                     }
                     if ui
-                        .add(egui::Button::new("Zoom out").shortcut_text("Ctrl+Minus"))
+                        .add(
+                            egui::Button::new("Zoom out").shortcut_text(keys.text("view.zoom_out")),
+                        )
                         .clicked()
                     {
                         self.canvas.step_zoom(false);
@@ -2161,6 +2163,14 @@ impl EditorApp {
                         self.performance_dialog = Some(self.performance);
                         ui.close_menu();
                     }
+                    if ui
+                        .button("Keyboard shortcuts…")
+                        .on_hover_text("Assign keys to any command – or edit shortcuts.txt")
+                        .clicked()
+                    {
+                        self.open_shortcut_editor();
+                        ui.close_menu();
+                    }
                 });
             });
         });
@@ -2178,9 +2188,10 @@ impl EditorApp {
                 ui.heading("Tools");
                 ui.add_space(4.0);
                 for (i, tool) in self.tools.iter().enumerate() {
+                    let id = format!("tool.{}", search::slug(tool.name()));
                     let button = egui::Button::new(tool.name())
                         .selected(self.active_tool == i)
-                        .shortcut_text(tool.key().to_string())
+                        .shortcut_text(self.keymap.text(&id))
                         .min_size(egui::vec2(150.0, 24.0));
                     if ui.add(button).clicked() {
                         self.active_tool = i;
@@ -2303,6 +2314,7 @@ impl EditorApp {
 
     fn layer_panel(&mut self, ctx: &egui::Context) {
         let mut action = None;
+        let keymap = self.keymap.clone();
         egui::SidePanel::right("layers")
             .resizable(true)
             .default_width(290.0)
@@ -2331,19 +2343,41 @@ impl EditorApp {
                     {
                         action = Some(LayerAction::Mask(MaskAction::Add { hide: false }));
                     }
+                    let with_keys = |what: &str, id: &str| {
+                        let k = keymap.text(id);
+                        if k.is_empty() {
+                            what.to_owned()
+                        } else {
+                            format!("{what} ({k})")
+                        }
+                    };
                     for (label, tip, a) in [
                         (
                             "⏶",
-                            "Move up (Ctrl+PgUp) – into or out of containers",
+                            with_keys("Move up – into or out of containers", "layer.move_layer_up"),
                             LayerAction::Move { up: true },
                         ),
                         (
                             "⏷",
-                            "Move down (Ctrl+PgDn) – into or out of containers",
+                            with_keys(
+                                "Move down – into or out of containers",
+                                "layer.move_layer_down",
+                            ),
                             LayerAction::Move { up: false },
                         ),
-                        ("Duplicate", "Ctrl+J", LayerAction::Duplicate),
-                        ("Delete", "Del", LayerAction::Delete),
+                        (
+                            "Duplicate",
+                            with_keys(
+                                "Duplicate – with a selection only the selected part",
+                                "layer.duplicate_layer",
+                            ),
+                            LayerAction::Duplicate,
+                        ),
+                        (
+                            "Delete",
+                            with_keys("Delete", "layer.delete_layer"),
+                            LayerAction::Delete,
+                        ),
                     ] {
                         if ui
                             .add_enabled(has, egui::Button::new(label))
@@ -2373,7 +2407,9 @@ impl EditorApp {
                     } else if ui
                         .add_enabled(can_pass, egui::Button::new("⏷ To passes"))
                         .on_hover_text("Hide the layer from the image – masks can still link to it")
-                        .on_disabled_hover_text("Only image and vector layers can become passes")
+                        .on_disabled_hover_text(
+                            "Only image, vector and generator layers can become passes",
+                        )
                         .clicked()
                     {
                         action = Some(LayerAction::ToPasses);
@@ -2394,95 +2430,98 @@ impl EditorApp {
                         let mut load_mask = None;
                         let mut load_alpha = false;
                         let (ctrl, shift) = (self.modifiers.command, self.modifiers.shift);
+                        let mut dropped: Option<(LayerId, DropAt)> = None;
                         for row in doc.state().rows(&self.collapsed) {
                             let Some(layer) = doc.state_mut().layer_mut(row.id) else {
                                 continue;
                             };
-                            ui.horizontal(|ui| {
-                                ui.add_space(row.level as f32 * 14.0);
-                                if row.member {
-                                    ui.add_space(16.0);
-                                }
-                                if layer.as_container().is_some() {
-                                    let open = !self.collapsed.contains(&layer.id);
-                                    if ui
-                                        .small_button(if open { "⏷" } else { "⏵" })
-                                        .on_hover_text(if open { "Collapse" } else { "Expand" })
-                                        .clicked()
-                                    {
-                                        if open {
-                                            self.collapsed.insert(layer.id);
-                                        } else {
-                                            self.collapsed.remove(&layer.id);
+                            let is_container = layer.as_container().is_some();
+                            let row_response = ui
+                                .horizontal(|ui| {
+                                    ui.add_space(row.level as f32 * 14.0);
+                                    if row.member {
+                                        ui.add_space(16.0);
+                                    }
+                                    if layer.as_container().is_some() {
+                                        let open = !self.collapsed.contains(&layer.id);
+                                        if ui
+                                            .small_button(if open { "⏷" } else { "⏵" })
+                                            .on_hover_text(if open { "Collapse" } else { "Expand" })
+                                            .clicked()
+                                        {
+                                            if open {
+                                                self.collapsed.insert(layer.id);
+                                            } else {
+                                                self.collapsed.remove(&layer.id);
+                                            }
                                         }
                                     }
-                                }
-                                changed |= ui
-                                    .checkbox(&mut layer.visible, "")
-                                    .on_hover_text("Visible")
-                                    .changed();
-                                let short = short_name(&layer.name);
-                                let long = short != layer.name;
-                                let mut text = egui::RichText::new(short);
-                                if row.hidden || row.orphan {
-                                    text = text.weak();
-                                }
-                                if layer.as_container().is_some() {
-                                    text = text.strong();
-                                }
-                                let here = selected == Some(layer.id);
-                                if ui
-                                    .selectable_label(here && !self.mask_target, text)
-                                    .on_hover_text(if long {
-                                        format!(
-                                            "{}
-Click: edit the layer's pixels
-Ctrl+click: select its pixels",
-                                            layer.name
-                                        )
+                                    changed |= ui
+                                        .checkbox(&mut layer.visible, "")
+                                        .on_hover_text("Visible")
+                                        .changed();
+                                    let short = short_name(&layer.name);
+                                    let long = short != layer.name;
+                                    let mut text = egui::RichText::new(short);
+                                    if row.hidden || row.orphan {
+                                        text = text.weak();
+                                    }
+                                    if layer.as_container().is_some() {
+                                        text = text.strong();
+                                    }
+                                    let here = selected == Some(layer.id);
+                                    let hover = if long {
+                                        format!("{}\n{LAYER_NAME_TIP}", layer.name)
                                     } else {
-                                        "Click: edit the layer's pixels
-Ctrl+click: select its pixels"
-                                            .to_owned()
-                                    })
-                                    .clicked()
-                                {
-                                    select = Some(layer.id);
-                                    if ctrl {
-                                        load_alpha = true;
+                                        LAYER_NAME_TIP.to_owned()
+                                    };
+                                    let name = ui
+                                        .selectable_label(here && !self.mask_target, text)
+                                        .interact(egui::Sense::drag())
+                                        .on_hover_text(hover);
+                                    if name.drag_started() {
+                                        name.dnd_set_drag_payload(layer.id);
                                     }
-                                }
-                                if let Some(m) = &mut layer.mask {
-                                    let mut icon = egui::RichText::new("◑");
-                                    if !m.enabled {
-                                        icon = icon.weak().strikethrough();
+                                    if name.clicked() {
+                                        select = Some(layer.id);
+                                        if ctrl {
+                                            load_alpha = true;
+                                        }
                                     }
-                                    if ui
-                                        .selectable_label(here && self.mask_target, icon)
-                                        .on_hover_text(
-                                            "Mask – click to paint on it\n\
+                                    if let Some(m) = &mut layer.mask {
+                                        let mut icon = egui::RichText::new("◑");
+                                        if !m.enabled {
+                                            icon = icon.weak().strikethrough();
+                                        }
+                                        if ui
+                                            .selectable_label(here && self.mask_target, icon)
+                                            .on_hover_text(
+                                                "Mask – click to paint on it\n\
                                              Ctrl+click: load as selection\n\
                                              Shift+click: turn on/off",
-                                        )
-                                        .clicked()
-                                    {
-                                        if ctrl {
-                                            load_mask = Some(layer.id);
-                                        } else if shift {
-                                            m.enabled = !m.enabled;
-                                            changed = true;
-                                        } else {
-                                            select_mask = Some(layer.id);
+                                            )
+                                            .clicked()
+                                        {
+                                            if ctrl {
+                                                load_mask = Some(layer.id);
+                                            } else if shift {
+                                                m.enabled = !m.enabled;
+                                                changed = true;
+                                            } else {
+                                                select_mask = Some(layer.id);
+                                            }
                                         }
                                     }
-                                }
-                                let kind = if row.orphan {
-                                    "no image below"
-                                } else {
-                                    layer.kind_label()
-                                };
-                                ui.weak(kind);
-                            });
+                                    let kind = if row.orphan {
+                                        "no image below"
+                                    } else {
+                                        layer.kind_label()
+                                    };
+                                    ui.weak(kind);
+                                })
+                                .response;
+                            dropped =
+                                dropped.or(drop_zone(ui, &row_response, row.id, is_container));
                         }
                         if let Some(id) = select {
                             doc.select(id);
@@ -2503,38 +2542,78 @@ Ctrl+click: select its pixels"
                         // Passes: nicht angezeigt, Masken können darauf verlinken
                         ui.add_space(6.0);
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.strong("Passes");
-                            ui.weak("not shown – masks link to them");
-                        });
+                        let header = ui
+                            .horizontal(|ui| {
+                                ui.strong("Passes");
+                                ui.weak("not shown – masks link to them");
+                            })
+                            .response;
+                        // Auf die Überschrift ziehen: in die Passes
+                        let mut to_passes = None;
+                        if header.dnd_hover_payload::<LayerId>().is_some() {
+                            ui.painter().rect_stroke(
+                                header.rect,
+                                2.0,
+                                ui.visuals().selection.stroke,
+                            );
+                        }
+                        if let Some(id) = header.dnd_release_payload::<LayerId>() {
+                            to_passes = Some(*id);
+                        }
                         let rows = doc.state().pass_rows();
                         if rows.is_empty() {
-                            ui.weak("Move image or vector layers here with ⏷ To passes.");
+                            ui.weak(
+                                "Move image, vector or generator layers here with ⏷ To passes.",
+                            );
                         }
                         let mut select_pass = None;
                         for row in rows {
                             let Some(layer) = doc.state().pass(row.id) else {
                                 continue;
                             };
-                            ui.horizontal(|ui| {
-                                ui.add_space(20.0);
-                                let here = selected == Some(layer.id);
-                                if ui
-                                    .selectable_label(here, short_name(&layer.name))
-                                    .on_hover_text(format!(
-                                        "{}\nSelected passes are shown alone on the canvas",
-                                        layer.name
-                                    ))
-                                    .clicked()
-                                {
-                                    select_pass = Some(layer.id);
-                                }
-                                ui.weak(layer.kind_label());
-                            });
+                            let row_response = ui
+                                .horizontal(|ui| {
+                                    ui.add_space(20.0);
+                                    let here = selected == Some(layer.id);
+                                    let name = ui
+                                        .selectable_label(here, short_name(&layer.name))
+                                        .interact(egui::Sense::drag())
+                                        .on_hover_text(format!(
+                                            "{}\nSelected passes are shown alone on the canvas\n\
+                                             Drag to move it",
+                                            layer.name
+                                        ));
+                                    if name.drag_started() {
+                                        name.dnd_set_drag_payload(layer.id);
+                                    }
+                                    if name.clicked() {
+                                        select_pass = Some(layer.id);
+                                    }
+                                    ui.weak(layer.kind_label());
+                                })
+                                .response;
+                            dropped = dropped.or(drop_zone(ui, &row_response, row.id, false));
                         }
                         if let Some(id) = select_pass {
                             doc.select(id);
                             self.mask_target = false;
+                        }
+                        // Gezogene Ebene ablegen – ein Undo-Schritt
+                        if let Some(id) = to_passes {
+                            if doc.apply(|s| s.move_to_passes(id)) {
+                                doc.select(id);
+                            } else {
+                                self.status =
+                                    "Only image, vector and generator layers can be passes"
+                                        .to_owned();
+                            }
+                        }
+                        if let Some((id, drop)) = dropped {
+                            if doc.apply(|s| s.move_to(id, drop)) {
+                                doc.select(id);
+                            } else {
+                                self.status = "The layer can't go there".to_owned();
+                            }
                         }
                     });
 
@@ -2620,7 +2699,13 @@ Ctrl+click: select its pixels"
                     ui.separator();
                 }
                 ui.menu_button(format!("{:.0} %", self.canvas.zoom() * 100.0), |ui| {
-                    if ui.button("Fit to window").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Fit to window")
+                                .shortcut_text(self.keymap.text("view.fit_on_screen")),
+                        )
+                        .clicked()
+                    {
                         self.canvas.request_fit();
                         ui.close_menu();
                     }
@@ -2829,6 +2914,11 @@ Ctrl+click: select its pixels"
                             );
                         ui.end_row();
                     }
+                    if let Some(q) = &mut d.quality {
+                        ui.label("Quality");
+                        ui.add(egui::Slider::new(q, 1..=100));
+                        ui.end_row();
+                    }
                 });
                 ui.add_space(6.0);
                 go = ui.button("Export").clicked();
@@ -2839,6 +2929,7 @@ Ctrl+click: select its pixels"
                 depth: Some(d.depth),
                 dither: d.dither,
                 view: d.bake_view.then_some((self.exposure, self.view)),
+                quality: d.quality.unwrap_or(90),
             };
             self.write_export(&d.path, options);
         } else if !open {
@@ -2977,7 +3068,7 @@ Ctrl+click: select its pixels"
 fn layer_add_menus(ui: &mut egui::Ui, action: &mut Option<LayerAction>) {
     if ui
         .button("+ Pixel layer")
-        .on_hover_text("Empty transparent layer to paint on (Ctrl+Shift+N)")
+        .on_hover_text("Empty transparent layer to paint on")
         .clicked()
     {
         *action = Some(LayerAction::AddPixelLayer);
@@ -2991,7 +3082,11 @@ fn layer_add_menus(ui: &mut egui::Ui, action: &mut Option<LayerAction>) {
         *action = Some(LayerAction::AddVectorLayer);
         ui.close_menu();
     }
-    if ui.button("+ Image…").on_hover_text("Ctrl+I").clicked() {
+    if ui
+        .button("+ Image…")
+        .on_hover_text("Add an image file as a new layer")
+        .clicked()
+    {
         *action = Some(LayerAction::AddImage);
         ui.close_menu();
     }
@@ -3176,7 +3271,7 @@ fn properties_ui(
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("Make selection")
-                    .on_hover_text("Ctrl+Enter – Shift: add, Alt: subtract")
+                    .on_hover_text("Shift: add, Alt: subtract")
                     .clicked()
                 {
                     *action = Some(LayerAction::VectorToSelection);
@@ -3191,16 +3286,9 @@ fn properties_ui(
             });
             ui.weak("Draw with the Pen (P), edit with Path select (A).");
         }
-        LayerKind::Generator {
-            generator,
-            values,
-            seed,
-        } => {
+        LayerKind::Generator { generator, values } => {
             ui.strong(generator.name());
             changed |= params_ui(ui, ("gen", id), generator.params(), values);
-            if generator.random() {
-                changed |= reroll(ui, seed);
-            }
             if ui
                 .button("Select pixels")
                 .on_hover_text(
@@ -3214,7 +3302,6 @@ fn properties_ui(
         LayerKind::Effect {
             effect,
             values,
-            seed,
             adjustment,
             link,
         } => {
@@ -3228,7 +3315,7 @@ fn properties_ui(
                 });
                 if mask_ui.passes.is_empty() {
                     ui.weak(
-                        "Move an image or vector layer to the passes (⏷ To passes) to use it here.",
+                        "Move an image, vector or generator layer to the passes (⏷ To passes) to use it here.",
                     );
                 } else if link.is_none() {
                     ui.weak("Choose a pass as source.");
@@ -3239,9 +3326,6 @@ fn properties_ui(
                 .on_hover_text("Applies to everything below instead of only the layer below")
                 .changed();
             changed |= params_ui(ui, ("fx", id), effect.params(), values);
-            if effect.random() {
-                changed |= reroll(ui, seed);
-            }
         }
     }
     ui.separator();
@@ -3252,6 +3336,47 @@ fn properties_ui(
     let is_image = matches!(layer.kind, LayerKind::Image(_));
     changed |= mask_section(ui, id, is_image, &mut layer.mask, action, mask_ui);
     changed
+}
+
+const LAYER_NAME_TIP: &str =
+    "Click: edit the layer's pixels\nCtrl+click: select its pixels\nDrag: move it";
+
+/// Gezogene Ebene über einer Zeile: zeigt, wo sie landet (Linie darüber/darunter, Rahmen =
+/// in den Container), und meldet beim Loslassen (Ebene, Ziel).
+fn drop_zone(
+    ui: &egui::Ui,
+    row: &egui::Response,
+    target: LayerId,
+    container: bool,
+) -> Option<(LayerId, DropAt)> {
+    let dragged = row.dnd_hover_payload::<LayerId>()?;
+    if *dragged == target {
+        return None;
+    }
+    let pos = ui.ctx().pointer_interact_pos()?;
+    let r = row.rect;
+    let t = (pos.y - r.top()) / r.height().max(1.0);
+    let drop = if container && (0.3..0.7).contains(&t) {
+        DropAt::Into(target)
+    } else if t < 0.5 {
+        DropAt::Above(target)
+    } else {
+        DropAt::Below(target)
+    };
+    let stroke = egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill);
+    let painter = ui.painter();
+    match drop {
+        DropAt::Above(_) => {
+            painter.hline(r.x_range(), r.top(), stroke);
+        }
+        DropAt::Below(_) => {
+            painter.hline(r.x_range(), r.bottom(), stroke);
+        }
+        DropAt::Into(_) => {
+            painter.rect_stroke(r, 2.0, stroke);
+        }
+    }
+    row.dnd_release_payload::<LayerId>().map(|d| (*d, drop))
 }
 
 /// Auswahl eines Passes samt Kanal (Masken, Effekte mit Pass-Eingabe). `none`: Beschriftung
@@ -3490,21 +3615,6 @@ fn tone_ui(ui: &mut egui::Ui, id: LayerId, tone: &mut crate::layers::Tone) -> bo
     changed
 }
 
-fn reroll(ui: &mut egui::Ui, seed: &mut u64) -> bool {
-    ui.horizontal(|ui| {
-        let clicked = ui
-            .button("Reroll")
-            .on_hover_text("New randomness, same settings")
-            .clicked();
-        ui.weak(format!("Seed {:08x}", *seed as u32));
-        if clicked {
-            *seed = rng::fresh_seed();
-        }
-        clicked
-    })
-    .inner
-}
-
 /// Neues Dokument; `background`: 0 = Weiß, 1 = Transparent, 2.. = Generator.
 fn blank_document(width: u32, height: u32, depth: BitDepth, background: usize) -> Document {
     let layer = match background {
@@ -3519,6 +3629,36 @@ fn blank_document(width: u32, height: u32, depth: BitDepth, background: usize) -
 }
 
 /// Neue leere Vektorebene über der gewählten (in den Passes: dort). Gibt ihre Id zurück.
+/// Die eigenen Pixel einer Bild-, Vektor- oder Generatorebene (Effekte und Container haben
+/// keine).
+fn own_pixels(doc: &Document, id: LayerId) -> Option<Raster> {
+    let (w, h) = doc.size();
+    let depth = doc.state().depth_of(id);
+    match &doc.state().layer(id)?.kind {
+        LayerKind::Image(r) => Some((**r).clone()),
+        LayerKind::Vector(shape) => Some(shape.render(w, h, depth)),
+        LayerKind::Generator { generator, values } => Some(generator.generate(w, h, depth, values)),
+        _ => None,
+    }
+}
+
+/// Strg+J mit Auswahl: der ausgewählte Teil der Ebene als neue Pixelebene darüber, mit
+/// Deckkraft und Blendmodus des Originals. `None`, wenn die Ebene keine eigenen Pixel hat.
+fn duplicate_selected_part(doc: &mut Document, id: LayerId) -> Option<LayerId> {
+    let (w, h) = doc.size();
+    let mut pixels = own_pixels(doc, id)?;
+    if let Some(outside) = selection::inverse(doc.selection().map(|s| &**s), w, h) {
+        selection::edit(&mut pixels, &outside, Edit::Clear);
+    }
+    let original = doc.state().layer(id)?;
+    let mut layer = Layer::image(format!("{} copy", original.name), pixels);
+    layer.opacity = original.opacity;
+    layer.blend = original.blend;
+    let copy = layer.id;
+    doc.apply(|s| s.insert_group(Some(id), layer));
+    Some(copy)
+}
+
 fn add_vector_layer(doc: &mut Document, color: [f32; 4]) -> LayerId {
     let mut count = 0;
     doc.state().for_each(|l| {
@@ -3591,24 +3731,15 @@ fn ui_visuals(brightness: f32) -> egui::Visuals {
 
 /// Export-Dialog; das Format, das die aktuelle Bit-Tiefe verlustfrei speichert, steht vorn.
 fn save_dialog(depth: BitDepth) -> rfd::FileDialog {
-    let exr = ("OpenEXR (32-bit float)", &["exr"][..]);
-    let png = ("PNG (8/16-bit)", &["png"][..]);
-    let tiff = ("TIFF (8/16-bit)", &["tif", "tiff"][..]);
-    let rest = [
-        ("JPEG (8-bit)", &["jpg", "jpeg"][..]),
-        ("WebP (8-bit)", &["webp"][..]),
-        ("BMP (8-bit)", &["bmp"][..]),
-    ];
-    let first = if depth == BitDepth::F32 {
-        [exr, png, tiff]
-    } else {
-        [png, tiff, exr]
-    };
-    first
-        .into_iter()
+    // Was die Bit-Tiefe des Bildes verlustfrei speichert, steht vorn
+    let first = if depth == BitDepth::F32 { "exr" } else { "png" };
+    let (lead, rest): (Vec<_>, Vec<_>) = export::SAVE_FORMATS
+        .iter()
+        .partition(|(_, ext)| ext[0] == first);
+    lead.into_iter()
         .chain(rest)
         .fold(rfd::FileDialog::new(), |d, (name, ext)| {
-            d.add_filter(name, ext)
+            d.add_filter(name.to_string(), ext)
         })
 }
 
@@ -3630,6 +3761,7 @@ impl eframe::App for EditorApp {
             ctx.set_visuals_of(egui::Theme::Dark, ui_visuals(self.ui_brightness));
             self.applied_brightness = Some(self.ui_brightness);
         }
+        self.handle_close_request(ctx);
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
         self.sync_render();
@@ -3649,6 +3781,9 @@ impl eframe::App for EditorApp {
         self.canvas_size_window(ctx);
         self.image_size_window(ctx);
         self.quick_search_window(ctx);
+        self.shortcut_window(ctx);
+        self.unsaved_window(ctx);
+        self.svg_window(ctx);
 
         // Bedienung abgeschlossen (Maus losgelassen) → ein Undo-Schritt
         if !ctx.input(|i| i.pointer.any_down()) {
@@ -3664,6 +3799,41 @@ impl eframe::App for EditorApp {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    #[test]
+    fn ctrl_j_with_selection_copies_only_the_selected_part() {
+        let red = Raster::filled(8, 4, BitDepth::U8, [1.0, 0.0, 0.0, 1.0]);
+        let mut layer = Layer::image("Red", red);
+        layer.opacity = 0.5;
+        let id = layer.id;
+        let mut doc = Document::new(StackState::new(8, 4, BitDepth::U8, vec![layer]), "t");
+        // Linke Hälfte ausgewählt
+        let sel = Raster::from_fn(8, 4, BitDepth::U8, |x, _| {
+            let v = if x < 4 { 1.0 } else { 0.0 };
+            [v, v, v, 1.0]
+        });
+        doc.set_selection(Some(sel));
+        let copy = duplicate_selected_part(&mut doc, id).expect("image layers have pixels");
+        let s = doc.state();
+        assert_eq!(s.layers.len(), 2);
+        assert_eq!(s.layers[1].id, copy, "copy lies above the original");
+        assert_eq!(s.layers[1].name, "Red copy");
+        assert_eq!(s.layers[1].opacity, 0.5);
+        let LayerKind::Image(px) = &s.layers[1].kind else {
+            panic!("pixel layer expected")
+        };
+        assert_eq!(px.color_at(1, 1)[3], 1.0);
+        assert_eq!(
+            px.color_at(6, 1)[3],
+            0.0,
+            "outside the selection stays empty"
+        );
+        // Effekte haben keine eigenen Pixel
+        let fx = Layer::effect(crate::effects::EFFECTS[0], false);
+        let fx_id = fx.id;
+        doc.apply(|s| s.layers.push(fx));
+        assert!(duplicate_selected_part(&mut doc, fx_id).is_none());
+    }
 
     #[test]
     fn long_names_are_shortened() {

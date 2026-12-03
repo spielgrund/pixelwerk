@@ -90,7 +90,7 @@ impl Effect for Optics {
     fn margin(&self, _: &Values) -> u32 {
         WHOLE
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, at: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, at: At) -> Raster {
         let img = Linear::of(src);
         let c = at.center(v.num("cx"), v.num("cy"));
         let hd = at.half_diagonal();
@@ -205,7 +205,7 @@ mod tests {
         let src = Raster::from_fn(16, 10, BitDepth::U8, |x, y| {
             [x as f32 / 16.0, y as f32 / 10.0, 0.5, 1.0]
         });
-        let out = Optics.apply(&src, &neutral(), 0, At::whole(&src));
+        let out = Optics.apply(&src, &neutral(), At::whole(&src));
         assert!(out.region_eq(&src, 0, 0, 16, 10));
     }
 
@@ -214,7 +214,7 @@ mod tests {
         let src = Raster::filled(40, 40, BitDepth::U8, [1.0; 4]);
         let mut v = neutral();
         v.set("vignette", Value::Num(80.0));
-        let out = Optics.apply(&src, &v, 0, At::whole(&src));
+        let out = Optics.apply(&src, &v, At::whole(&src));
         assert!(out.color_at(20, 20)[0] > 0.99);
         assert!(out.color_at(0, 0)[0] < 0.6);
     }
@@ -231,7 +231,7 @@ mod tests {
             let mut v = neutral();
             v.set("aberration", Value::Num(20.0));
             v.set("spectral", Value::Bool(spectral));
-            let out = Optics.apply(&src, &v, 0, At::whole(&src));
+            let out = Optics.apply(&src, &v, At::whole(&src));
             let fringe = (10..20).any(|x| {
                 let p = out.color_at(x, 30);
                 (p[0] - p[2]).abs() > 0.2
@@ -251,10 +251,10 @@ mod tests {
         let mut v = neutral();
         v.set("bulge", Value::Num(80.0));
         v.set("fit", Value::Bool(false));
-        let out = Optics.apply(&src, &v, 0, At::whole(&src));
+        let out = Optics.apply(&src, &v, At::whole(&src));
         assert_eq!(out.color_at(0, 0)[3], 0.0);
         v.set("fit", Value::Bool(true));
-        let out = Optics.apply(&src, &v, 0, At::whole(&src));
+        let out = Optics.apply(&src, &v, At::whole(&src));
         assert!(out.color_at(0, 0)[3] > 0.9);
     }
 }

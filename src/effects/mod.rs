@@ -11,7 +11,7 @@
 //! - `imageops`: `map_raster!(src, img => imageops::…(img))` – bei 32 Bit in linearem Licht
 //!
 //! `apply` darf die Eingabe nie verändern, muss ein Bild derselben Größe und Bit-Tiefe
-//! liefern und bei gleichen Werten und gleichem Seed immer dasselbe Ergebnis haben
+//! liefern und bei gleichen Werten immer dasselbe Ergebnis haben
 //! (sonst funktioniert der Render-Cache nicht).
 
 mod color;
@@ -69,11 +69,6 @@ pub trait Effect: Send + Sync {
     fn name(&self) -> &'static str;
     fn params(&self) -> &'static [Param];
 
-    /// Ob der Seed das Ergebnis beeinflusst („Neu würfeln“ ergibt Sinn).
-    fn random(&self) -> bool {
-        false
-    }
-
     /// How many pixels around a pixel the effect reads (e.g. blur radius). The renderer
     /// uses it to recompute only the area around a change (e.g. a brush stroke).
     fn margin(&self, _v: &Values) -> u32 {
@@ -82,7 +77,7 @@ pub trait Effect: Send + Sync {
 
     /// `at`: where `src` lies on the canvas and how big the canvas is. `src` may be a
     /// cut-out; effects whose result depends on the position (noise) must use it.
-    fn apply(&self, src: &Raster, v: &Values, seed: u64, at: At) -> Raster;
+    fn apply(&self, src: &Raster, v: &Values, at: At) -> Raster;
 
     /// Liest einen verlinkten Pass (Displace, Variable Blur) – die Ebene bekommt dann eine
     /// Auswahl „Source“ wie eine Maske.
@@ -92,15 +87,8 @@ pub trait Effect: Send + Sync {
 
     /// Mit Pass: `pass` sind die Werte 0..1 des gewählten Kanals, ein Wert pro Pixel von
     /// `src` (gleicher Ausschnitt). `None`: kein Pass verlinkt oder er fehlt.
-    fn apply_with_pass(
-        &self,
-        src: &Raster,
-        _pass: Option<&[f32]>,
-        v: &Values,
-        seed: u64,
-        at: At,
-    ) -> Raster {
-        self.apply(src, v, seed, at)
+    fn apply_with_pass(&self, src: &Raster, _pass: Option<&[f32]>, v: &Values, at: At) -> Raster {
+        self.apply(src, v, at)
     }
 }
 
@@ -137,8 +125,15 @@ pub fn by_id(id: &str) -> Option<&'static dyn Effect> {
 /// Gradationskurven: erst die Kurve des Kanals, dann die Gesamtkurve (wie in Photoshop).
 pub struct Curves;
 
-static CURVES_PARAMS: LazyLock<Vec<Param>> =
-    LazyLock::new(|| vec![Param::curves("curves", "Curves")]);
+static CURVES_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    vec![
+        Param::curves("curves", "Curves"),
+        Param::choice("target", "RGB curve on", &["Colors", "Brightness only"], 0).tip(
+            "Colors: each channel is bent (contrast curves also saturate) ·              Brightness only: hue and saturation stay",
+        ),
+        Param::slider("amount", "Strength", 0.0, 100.0, 100.0).unit(" %"),
+    ]
+});
 
 impl Effect for Curves {
     fn id(&self) -> &'static str {
@@ -150,13 +145,29 @@ impl Effect for Curves {
     fn params(&self) -> &'static [Param] {
         &CURVES_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let c = v.curves("curves");
         let master = c.master.sampler();
         let ch = [c.red.sampler(), c.green.sampler(), c.blue.sampler()];
+        let luma_only = v.choice("target") == 1;
+        let amount = v.num("amount") / 100.0;
         src.map_perceptual(|[r, g, b, a]| {
-            let f = |i: usize, x: f32| master.eval(ch[i].eval(x));
-            [f(0, r), f(1, g), f(2, b), a]
+            // Erst die Kanalkurven (tönen), dann die RGB-Kurve
+            let tinted = [ch[0].eval(r), ch[1].eval(g), ch[2].eval(b)];
+            let out = if luma_only {
+                let l = 0.299 * tinted[0] + 0.587 * tinted[1] + 0.114 * tinted[2];
+                let k = if l > 1e-6 { master.eval(l) / l } else { 1.0 };
+                if l > 1e-6 {
+                    tinted.map(|x| x * k)
+                } else {
+                    [master.eval(0.0); 3]
+                }
+            } else {
+                tinted.map(|x| master.eval(x))
+            };
+            let o = [r, g, b];
+            let mix: [f32; 3] = std::array::from_fn(|i| o[i] + (out[i] - o[i]) * amount);
+            [mix[0], mix[1], mix[2], a]
         })
     }
 }
@@ -175,7 +186,7 @@ impl Effect for Grayscale {
     fn params(&self) -> &'static [Param] {
         &NO_PARAMS
     }
-    fn apply(&self, src: &Raster, _: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, _: &Values, _: At) -> Raster {
         src.map_perceptual(|[r, g, b, a]| {
             let l = 0.299 * r + 0.587 * g + 0.114 * b;
             [l, l, l, a]
@@ -195,7 +206,7 @@ impl Effect for Invert {
     fn params(&self) -> &'static [Param] {
         &NO_PARAMS
     }
-    fn apply(&self, src: &Raster, _: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, _: &Values, _: At) -> Raster {
         src.map_perceptual(|[r, g, b, a]| [1.0 - r, 1.0 - g, 1.0 - b, a])
     }
 }
@@ -219,7 +230,7 @@ impl Effect for BrightnessContrast {
     fn params(&self) -> &'static [Param] {
         &BC_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let offset = v.num("brightness") / 200.0;
         let factor = ((100.0 + v.num("contrast")) / 100.0).powi(2);
         let f = |x: f32| (x - 0.5) * factor + 0.5 + offset;
@@ -248,7 +259,7 @@ impl Effect for Tint {
     fn params(&self) -> &'static [Param] {
         &TINT_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let [cr, cg, cb, _] = v.color("color");
         let t = v.num("amount") / 100.0;
         let keep = v.bool("keep_light");
@@ -279,15 +290,71 @@ impl Effect for Tint {
 
 // --- Struktur -----------------------------------------------------------------
 
+/// Filmkorn wie in GlitchR: Korngröße, weich oder kantig, feinere Körner dazwischen,
+/// grau oder farbig, am stärksten in einem Tonbereich.
 pub struct Grain;
 
 static GRAIN_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
     vec![
-        Param::slider("amount", "Amount", 0.0, 100.0, 25.0).unit(" %"),
-        Param::choice("kind", "Distribution", &["Uniform", "Gaussian"], 1),
-        Param::toggle("mono", "Monochrome", true),
+        Param::slider("amount", "Amount", 0.0, 200.0, 35.0).unit(" %"),
+        Param::slider("size", "Grain size", 0.5, 20.0, 1.5)
+            .unit(" px")
+            .decimals(1)
+            .logarithmic()
+            .tip("How big one grain is"),
+        Param::slider("softness", "Softness", 0.0, 100.0, 50.0)
+            .unit(" %")
+            .tip("Crisp, square grains (0 %) or soft, round ones"),
+        Param::slider("roughness", "Roughness", 0.0, 100.0, 40.0)
+            .unit(" %")
+            .tip("Finer grains among the big ones"),
+        Param::slider("color", "Color", 0.0, 100.0, 15.0)
+            .unit(" %")
+            .tip("Gray grain (0 %) or each color channel grained on its own, like color film"),
+        Param::choice(
+            "response",
+            "Strongest in",
+            &["Mid tones (film)", "Evenly", "Shadows", "Highlights"],
+            0,
+        )
+        .tip("Mid tones: as on film, blacks and whites stay cleaner"),
+        Param::slider("variation", "Variation", 0.0, 100.0, 0.0)
+            .tip("Another pattern with the same look"),
     ]
 });
+
+/// Etwa glockenförmiger Zufallswert −1..1 für den Gitterpunkt (x, y) der Schicht `k`.
+fn grain_cell(x: i64, y: i64, k: u64, seed: u64) -> f32 {
+    let h = rng::mix(seed ^ rng::mix((x as u64) << 32 ^ (y as u64 & 0xFFFF_FFFF)) ^ k);
+    let part = |shift: u32| ((h >> shift) & 0x3FF) as f32 / 1023.0;
+    (part(0) + part(10) + part(20) - 1.5) / 1.5
+}
+
+/// Korn der Schicht `k` bei (x, y) mit Körnern von `size` px – kantig bis weich.
+fn grain_at(x: f32, y: f32, size: f32, soft: f32, k: u64, seed: u64) -> f32 {
+    let (gx, gy) = (x / size, y / size);
+    let (x0, y0) = (gx.floor() as i64, gy.floor() as i64);
+    let crisp_value = grain_cell(x0, y0, k, seed);
+    if soft <= 0.0 {
+        return crisp_value;
+    }
+    // Weich: zwischen den vier umliegenden Kornmitten
+    let (fx, fy) = (gx - x0 as f32 - 0.5, gy - y0 as f32 - 0.5);
+    let ix = if fx < 0.0 { x0 - 1 } else { x0 };
+    let iy = if fy < 0.0 { y0 - 1 } else { y0 };
+    let smooth = |t: f32| {
+        let t = if t < 0.0 { t + 1.0 } else { t };
+        t * t * (3.0 - 2.0 * t)
+    };
+    let (tx, ty) = (smooth(fx), smooth(fy));
+    let top = grain_cell(ix, iy, k, seed) * (1.0 - tx) + grain_cell(ix + 1, iy, k, seed) * tx;
+    let bottom =
+        grain_cell(ix, iy + 1, k, seed) * (1.0 - tx) + grain_cell(ix + 1, iy + 1, k, seed) * tx;
+    // Weiches Mischen verliert Kontrast – wieder anheben
+    let soft_value = (top * (1.0 - ty) + bottom * ty) * 1.6;
+    let crisp = (1.0 - soft) * (1.0 - soft);
+    crisp_value * crisp + soft_value * (1.0 - crisp)
+}
 
 impl Effect for Grain {
     fn id(&self) -> &'static str {
@@ -299,40 +366,47 @@ impl Effect for Grain {
     fn params(&self) -> &'static [Param] {
         &GRAIN_PARAMS
     }
-    fn random(&self) -> bool {
-        true
-    }
-    fn apply(&self, src: &Raster, v: &Values, seed: u64, at: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, at: At) -> Raster {
         let [ox, oy] = at.origin;
-        let amount = v.num("amount") / 100.0 * 0.5;
-        let gauss = v.choice("kind") == 1;
-        let mono = v.bool("mono");
-        let noise = move |x: u32, y: u32, ch: u32| {
-            let (x, y) = (x + ox, y + oy);
-            let n = if gauss {
-                // Summe von vier Gleichverteilungen ≈ Normalverteilung
-                (0..4)
-                    .map(|k| rng::unit(rng::stream(seed, ch as u64 * 4 + k), x, y))
-                    .sum::<f32>()
-                    / 2.0
-                    - 1.0
-            } else {
-                rng::unit(rng::stream(seed, ch as u64), x, y) * 2.0 - 1.0
-            };
-            n * amount
+        let amount = v.num("amount") / 100.0;
+        let size = v.num("size").max(0.5);
+        let soft = v.num("softness") / 100.0;
+        let rough = v.num("roughness") / 100.0;
+        let colored = v.num("color") / 100.0;
+        let response = v.choice("response");
+        let seed = v.num("variation") as u64;
+        let layered = move |x: f32, y: f32, k: u64| {
+            let big = grain_at(x, y, size, soft, k, seed);
+            if rough <= 0.0 {
+                return big;
+            }
+            let fine = grain_at(x, y, (size / 2.3).max(0.5), soft, k + 11, seed);
+            (big + fine * rough) / (1.0 + rough * rough).sqrt()
         };
         src.map_perceptual_xy(|x, y, [r, g, b, a]| {
-            if mono {
-                let n = noise(x, y, 0);
-                [r + n, g + n, b + n, a]
-            } else {
-                [
-                    r + noise(x, y, 0),
-                    g + noise(x, y, 1),
-                    b + noise(x, y, 2),
-                    a,
-                ]
+            if amount <= 0.0 {
+                return [r, g, b, a];
             }
+            let l = (0.3 * r + 0.59 * g + 0.11 * b).clamp(0.0, 1.0);
+            let weight = match response {
+                1 => 1.0,
+                2 => 0.15 + 0.85 * (1.0 - l) * (1.0 - l),
+                3 => 0.15 + 0.85 * l * l,
+                _ => 0.25 + 3.0 * l * (1.0 - l),
+            };
+            // Position auf der Leinwand: Ausschnitte passen zum ganzen Bild
+            let (px, py) = ((x + ox) as f32 + 0.5, (y + oy) as f32 + 0.5);
+            let mono = layered(px, py, 0);
+            let k = amount * weight * 0.22;
+            let channel = |q: f32, ch: u64| {
+                let n = if colored > 0.0 {
+                    mono * (1.0 - colored) + layered(px, py, ch + 1) * colored
+                } else {
+                    mono
+                };
+                q + n * k
+            };
+            [channel(r, 0), channel(g, 1), channel(b, 2), a]
         })
     }
 }
@@ -398,8 +472,8 @@ mod tests {
             for d in BitDepth::ALL {
                 let src =
                     Raster::from_fn(9, 7, d, |x, y| [x as f32 / 9.0, y as f32 / 7.0, 0.5, 1.0]);
-                let a = e.apply(&src, &defaults(e), 42, At::whole(&src));
-                let b = e.apply(&src, &defaults(e), 42, At::whole(&src));
+                let a = e.apply(&src, &defaults(e), At::whole(&src));
+                let b = e.apply(&src, &defaults(e), At::whole(&src));
                 assert_eq!(a.dimensions(), (9, 7), "{}", e.name());
                 assert_eq!(a.depth(), d, "{}", e.name());
                 assert!(
@@ -412,11 +486,60 @@ mod tests {
     }
 
     #[test]
-    fn grain_depends_on_seed() {
+    fn curves_brightness_only_keeps_the_hue() {
+        use crate::curves::Curve;
+        use crate::params::Value;
+        let mut v = defaults(&Curves);
+        let c = crate::curves::Curves {
+            master: Curve(vec![[0.0, 0.0], [0.5, 0.75], [1.0, 1.0]]),
+            ..Default::default()
+        };
+        v.set("curves", Value::Curves(c));
+        let src = Raster::filled(1, 1, BitDepth::U16, [0.4, 0.2, 0.1, 1.0]);
+        let colors = Curves.apply(&src, &v, At::whole(&src)).color_at(0, 0);
+        v.set("target", Value::Choice(1));
+        let bright = Curves.apply(&src, &v, At::whole(&src)).color_at(0, 0);
+        // Nur Helligkeit: Verhältnis der Kanäle bleibt
+        assert!((bright[0] / bright[1] - 2.0).abs() < 0.02, "{bright:?}");
+        assert!(
+            (colors[0] - bright[0]).abs() > 0.01,
+            "{colors:?} {bright:?}"
+        );
+        v.set("amount", Value::Num(0.0));
+        let none = Curves.apply(&src, &v, At::whole(&src)).color_at(0, 0);
+        assert!((none[0] - 0.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn grain_size_and_color() {
+        use crate::params::Value;
+        let src = Raster::filled(32, 32, BitDepth::U16, [0.5, 0.5, 0.5, 1.0]);
+        let mut v = defaults(&Grain);
+        v.set("size", Value::Num(8.0));
+        v.set("softness", Value::Num(0.0));
+        v.set("roughness", Value::Num(0.0));
+        v.set("color", Value::Num(0.0));
+        let out = Grain.apply(&src, &v, At::whole(&src));
+        // Kantige Körner von 8 px: innerhalb eines Korns gleich, grau
+        assert_eq!(out.color_at(0, 0), out.color_at(7, 7));
+        let p = out.color_at(3, 3);
+        assert!(p[0] == p[1] && p[1] == p[2]);
+        assert!((0..4).any(|i| out.color_at(i * 8, 0) != out.color_at(0, 0)));
+        // Farbkorn: Kanäle unterscheiden sich
+        v.set("color", Value::Num(100.0));
+        let out = Grain.apply(&src, &v, At::whole(&src));
+        let p = out.color_at(3, 3);
+        assert!(p[0] != p[1] || p[1] != p[2]);
+    }
+
+    #[test]
+    fn grain_variation_changes_the_pattern() {
         let src = Raster::filled(16, 16, BitDepth::U8, [0.5, 0.5, 0.5, 1.0]);
         let v = defaults(&Grain);
-        assert!(!Grain.apply(&src, &v, 1, At::whole(&src)).region_eq(
-            &Grain.apply(&src, &v, 2, At::whole(&src)),
+        let mut other = v.clone();
+        other.set("variation", crate::params::Value::Num(1.0));
+        assert!(!Grain.apply(&src, &v, At::whole(&src)).region_eq(
+            &Grain.apply(&src, &other, At::whole(&src)),
             0,
             0,
             16,
@@ -436,8 +559,7 @@ mod tests {
                 .iter()
                 .map(|&d| {
                     let src = Raster::filled(2, 2, d, [0.7, 0.3, 0.1, 1.0]);
-                    e.apply(&src, &defaults(e), 0, At::whole(&src))
-                        .color_at(0, 0)
+                    e.apply(&src, &defaults(e), At::whole(&src)).color_at(0, 0)
                 })
                 .collect();
             for r in &results[1..] {
@@ -465,7 +587,7 @@ mod tests {
         });
         for &e in EFFECTS {
             let v = defaults(e);
-            let full = e.apply(&src, &v, 9, At::whole(&src));
+            let full = e.apply(&src, &v, At::whole(&src));
             let inner = crate::raster::Region {
                 x: 18,
                 y: 12,
@@ -477,7 +599,7 @@ mod tests {
                 origin: [outer.x, outer.y],
                 canvas: [40, 30],
             };
-            let part = e.apply(&src.crop_region(outer), &v, 9, at);
+            let part = e.apply(&src.crop_region(outer), &v, at);
             let part = part.crop(inner.x - outer.x, inner.y - outer.y, inner.w, inner.h);
             assert!(
                 full.crop_region(inner)

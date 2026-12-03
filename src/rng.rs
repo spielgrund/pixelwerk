@@ -1,8 +1,6 @@
 //! Reproduzierbarer Zufall: gleicher Seed + gleiche Position → gleicher Wert.
-//! Damit sehen Effekte mit Zufall bei jedem Rendern gleich aus, und „Neu würfeln“
-//! ändert nur den Seed.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! Damit sehen Effekte mit Zufall bei jedem Rendern gleich aus; ein anderes Muster gibt es
+//! über den Regler „Variation“ (Noise, Grain).
 
 /// SplitMix64 – schnell und gut genug für Bildrauschen.
 pub fn mix(mut z: u64) -> u64 {
@@ -25,15 +23,6 @@ pub fn hash3(seed: u64, a: u32, b: u32) -> u64 {
 /// Zufallswert in 0..1 für (seed, a, b).
 pub fn unit(seed: u64, a: u32, b: u32) -> f32 {
     (hash3(seed, a, b) >> 40) as f32 / (1u64 << 24) as f32
-}
-
-/// Ein neuer, nicht vorhersagbarer Seed (für neue Ebenen und „Neu würfeln“).
-pub fn fresh_seed() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    mix(time ^ mix(COUNTER.fetch_add(1, Ordering::Relaxed)))
 }
 
 #[cfg(test)]

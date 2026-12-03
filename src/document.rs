@@ -115,6 +115,16 @@ impl Document {
             let mut doc = Self::new(state, stem);
             doc.path = Some(path.to_path_buf());
             Ok((doc, warnings))
+        } else if crate::formats::is_psd(path) {
+            // Photoshop: Ebenen und Gruppen übernehmen
+            let psd = crate::formats::load_psd(path)?;
+            let layers = if psd.layers.is_empty() {
+                vec![Layer::image(stem.clone(), psd.composite)]
+            } else {
+                psd.layers
+            };
+            let state = StackState::new(psd.width, psd.height, BitDepth::U8, layers);
+            Ok((Self::new(state, stem), Vec::new()))
         } else {
             let raster = export::load_image(path)?;
             let (w, h) = raster.dimensions();

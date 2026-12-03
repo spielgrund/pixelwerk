@@ -84,12 +84,10 @@ enum KindFile {
     Generator {
         id: String,
         values: Values,
-        seed: u64,
     },
     Effect {
         id: String,
         values: Values,
-        seed: u64,
         adjustment: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         link: Option<LinkFile>,
@@ -152,25 +150,18 @@ fn layer_files(
                 LayerKind::Image(raster) => KindFile::Image {
                     file: images.add(raster)?,
                 },
-                LayerKind::Generator {
-                    generator,
-                    values,
-                    seed,
-                } => KindFile::Generator {
+                LayerKind::Generator { generator, values } => KindFile::Generator {
                     id: generator.id().to_owned(),
                     values: values.clone(),
-                    seed: *seed,
                 },
                 LayerKind::Effect {
                     effect,
                     values,
-                    seed,
                     adjustment,
                     link,
                 } => KindFile::Effect {
                     id: effect.id().to_owned(),
                     values: values.clone(),
-                    seed: *seed,
                     adjustment: *adjustment,
                     link: link.and_then(|l| {
                         Some(LinkFile {
@@ -358,11 +349,10 @@ impl Loader {
             };
             let kind = match lf.kind {
                 KindFile::Image { file } => LayerKind::Image(self.image(file, depth)?),
-                KindFile::Generator { id, values, seed } => match generators::by_id(&id) {
+                KindFile::Generator { id, values } => match generators::by_id(&id) {
                     Some(generator) => LayerKind::Generator {
                         generator,
                         values: values.normalized(generator.params()),
-                        seed,
                     },
                     None => {
                         self.warnings.push(format!(
@@ -375,14 +365,12 @@ impl Loader {
                 KindFile::Effect {
                     id,
                     values,
-                    seed,
                     adjustment,
                     link,
                 } => match effects::by_id(&id) {
                     Some(effect) => LayerKind::Effect {
                         effect,
                         values: values.normalized(effect.params()),
-                        seed,
                         adjustment,
                         link: link.and_then(|l| {
                             Some(PassLink {
@@ -525,22 +513,12 @@ mod tests {
         assert!(!back.layers[2].visible);
 
         let LayerKind::Effect {
-            values,
-            seed,
-            adjustment,
-            ..
+            values, adjustment, ..
         } = &back.layers[3].kind
         else {
             panic!("Effekt erwartet")
         };
-        let LayerKind::Effect {
-            seed: orig_seed, ..
-        } = &state.layers[3].kind
-        else {
-            unreachable!()
-        };
         assert_eq!(values.num("amount"), 80.0);
-        assert_eq!(seed, orig_seed);
         assert!(adjustment);
     }
 

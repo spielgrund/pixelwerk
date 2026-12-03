@@ -38,7 +38,7 @@ impl Effect for Levels {
     fn params(&self) -> &'static [Param] {
         &LEVELS_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let ib = v.num("in_black") / 255.0;
         let iw = (v.num("in_white") / 255.0).max(ib + 1.0 / 255.0);
         let inv_gamma = 1.0 / v.num("gamma").max(0.01);
@@ -70,7 +70,7 @@ impl Effect for HueSaturation {
     fn params(&self) -> &'static [Param] {
         &HUE_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         // Drehung um die Grauachse (YIQ): funktioniert auch mit HDR-Werten über 1
         let (s, c) = v.num("hue").to_radians().sin_cos();
         let sat = 1.0 + v.num("saturation") / 100.0;
@@ -123,7 +123,7 @@ impl Effect for Exposure {
     fn params(&self) -> &'static [Param] {
         &EXPOSURE_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         // In linearem Licht, wie eine Kamera-Belichtung
         let k = 2f32.powf(v.num("exposure"));
         let offset = v.num("offset");
@@ -153,7 +153,7 @@ impl Effect for Threshold {
     fn params(&self) -> &'static [Param] {
         &THRESHOLD_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let t = v.num("level") / 255.0;
         src.map_perceptual(|[r, g, b, a]| {
             let x = if luma(r, g, b) >= t { 1.0 } else { 0.0 };
@@ -177,7 +177,7 @@ impl Effect for Posterize {
     fn params(&self) -> &'static [Param] {
         &POSTERIZE_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let n = (v.num("levels").round() - 1.0).max(1.0);
         let f = |x: f32| (x.clamp(0.0, 1.0) * n).round() / n;
         src.map_perceptual(|[r, g, b, a]| [f(r), f(g), f(b), a])
@@ -226,7 +226,7 @@ impl Effect for Lighting {
     fn params(&self) -> &'static [Param] {
         &LIGHTING_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let k = 2f32.powf(v.num("exposure"));
         let contrast = v.num("contrast") / 100.0;
         let ranges =
@@ -365,7 +365,7 @@ impl Effect for Ramp {
     fn params(&self) -> &'static [Param] {
         &RAMP_PARAMS
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let gradient = v.gradient("gradient");
         let (source, mix) = (v.choice("source"), v.choice("mix"));
         let repeats = v.num("repeats").round().max(1.0);
@@ -434,7 +434,7 @@ mod tests {
             v.set(k, Value::Num(*n));
         }
         let src = Raster::filled(1, 1, BitDepth::U16, c);
-        e.apply(&src, &v, 0, At::whole(&src)).color_at(0, 0)
+        e.apply(&src, &v, At::whole(&src)).color_at(0, 0)
     }
 
     fn near(a: f32, b: f32) -> bool {

@@ -13,11 +13,7 @@ pub trait Generator: Send + Sync {
     fn name(&self) -> &'static str;
     fn params(&self) -> &'static [Param];
 
-    fn random(&self) -> bool {
-        false
-    }
-
-    fn generate(&self, width: u32, height: u32, depth: BitDepth, v: &Values, seed: u64) -> Raster;
+    fn generate(&self, width: u32, height: u32, depth: BitDepth, v: &Values) -> Raster;
 }
 
 pub static GENERATORS: &[&dyn Generator] = &[&SolidColor, &Gradient, &Noise];
@@ -41,7 +37,7 @@ impl Generator for SolidColor {
     fn params(&self) -> &'static [Param] {
         &SOLID_PARAMS
     }
-    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values, _: u64) -> Raster {
+    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values) -> Raster {
         Raster::filled(w, h, depth, v.color("color"))
     }
 }
@@ -54,7 +50,7 @@ static GRADIENT_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
         Param::gradient(
             "gradient",
             "Colors",
-            crate::curves::Gradient::two([0.05, 0.05, 0.1, 1.0], [0.95, 0.6, 0.3, 1.0]),
+            crate::curves::Gradient::two([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
         ),
         Param::choice("repeat", "Repeat", &["None", "Repeat", "Mirror"], 0)
             .tip("Beyond the end point: keep the last color, start again, or go back and forth"),
@@ -116,7 +112,7 @@ impl Generator for Gradient {
     fn params(&self) -> &'static [Param] {
         &GRADIENT_PARAMS
     }
-    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values, _: u64) -> Raster {
+    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values) -> Raster {
         let gradient = v.gradient("gradient");
         let radial = v.choice("shape") == 1;
         let mode = v.choice("repeat");
@@ -147,6 +143,8 @@ static NOISE_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
         Param::slider("octaves", "Octaves", 1.0, 8.0, 4.0),
         Param::slider("contrast", "Contrast", 0.0, 300.0, 100.0).unit(" %"),
         Param::toggle("color", "Color", false),
+        Param::slider("variation", "Variation", 0.0, 100.0, 0.0)
+            .tip("Another pattern with the same look"),
     ]
 });
 
@@ -183,14 +181,12 @@ impl Generator for Noise {
     fn params(&self) -> &'static [Param] {
         &NOISE_PARAMS
     }
-    fn random(&self) -> bool {
-        true
-    }
-    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values, seed: u64) -> Raster {
+    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values) -> Raster {
         let size = v.num("size").max(1.0);
         let octaves = v.num("octaves").round().clamp(1.0, 8.0) as u32;
         let contrast = v.num("contrast") / 100.0;
         let colored = v.bool("color");
+        let seed = v.num("variation") as u64;
         Raster::from_fn(w, h, depth, |x, y| {
             let (fx, fy) = (x as f32 / size, y as f32 / size);
             let ch = |c: u64| {
@@ -216,9 +212,9 @@ mod tests {
         for &g in GENERATORS {
             for d in BitDepth::ALL {
                 let v = Values::defaults(g.params());
-                let r = g.generate(13, 5, d, &v, 1);
+                let r = g.generate(13, 5, d, &v);
                 assert_eq!((r.dimensions(), r.depth()), ((13, 5), d), "{}", g.name());
-                assert!(r.region_eq(&g.generate(13, 5, d, &v, 1), 0, 0, 13, 5));
+                assert!(r.region_eq(&g.generate(13, 5, d, &v), 0, 0, 13, 5));
             }
         }
     }
@@ -230,19 +226,16 @@ mod tests {
         for (k, n) in [("x0", 0.0), ("y0", 50.0), ("x1", 100.0), ("y1", 50.0)] {
             v.set(k, Value::Num(n));
         }
-        let r = Gradient.generate(100, 1, BitDepth::U16, &v, 0);
+        let r = Gradient.generate(100, 1, BitDepth::U16, &v);
         let (left, right) = (r.color_at(0, 0), r.color_at(99, 0));
-        assert!(
-            (left[0] - 0.05).abs() < 0.02 && (right[0] - 0.95).abs() < 0.02,
-            "{left:?} {right:?}"
-        );
+        assert!(left[0] < 0.02 && right[0] > 0.98, "{left:?} {right:?}");
         // Endpunkt in der Mitte: wiederholen beginnt neu, spiegeln läuft zurück
         v.set("x1", Value::Num(50.0));
         v.set("repeat", Value::Choice(1));
-        let r = Gradient.generate(100, 1, BitDepth::U16, &v, 0);
+        let r = Gradient.generate(100, 1, BitDepth::U16, &v);
         assert!(r.color_at(52, 0)[0] < 0.2, "repeat starts again");
         v.set("repeat", Value::Choice(2));
-        let r = Gradient.generate(100, 1, BitDepth::U16, &v, 0);
+        let r = Gradient.generate(100, 1, BitDepth::U16, &v);
         assert!(r.color_at(52, 0)[0] > 0.8, "mirror goes back");
         assert!(r.color_at(99, 0)[0] < 0.2);
         // Punkte setzen und lesen

@@ -9,6 +9,7 @@ mod document;
 mod editors;
 mod effects;
 mod export;
+mod formats;
 mod generators;
 mod geometry;
 mod history;

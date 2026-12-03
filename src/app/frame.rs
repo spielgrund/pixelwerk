@@ -478,7 +478,13 @@ impl EditorApp {
                     return;
                 }
                 let Some(t) = &mut self.transform else {
-                    if ui.button("Free transform (Ctrl+T)").clicked() {
+                    let keys = self.keymap.text("edit.free_transform");
+                    let label = if keys.is_empty() {
+                        "Free transform".to_owned()
+                    } else {
+                        format!("Free transform ({keys})")
+                    };
+                    if ui.button(label).clicked() {
                         self.start_free_transform();
                     }
                     return;

@@ -105,7 +105,7 @@ impl SubPath {
             for k in 0..=n {
                 let t = k as f32 / n as f32;
                 let d = dist(bezier(&seg, t), p);
-                if best.map_or(true, |(_, _, b)| d < b) {
+                if best.is_none_or(|(_, _, b)| d < b) {
                     best = Some((i, t, d));
                 }
             }

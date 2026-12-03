@@ -11,8 +11,8 @@
 //! Ausgang in die Bit-Tiefe darüber umgerechnet; von 32 Bit nach 8/16 Bit mit Belichtung und
 //! Tone Mapping.
 //!
-//! **Passes** liegen in einer eigenen Liste unter den Ebenen: Bild- und Vektorebenen, die
-//! nicht im Bild erscheinen, auf die aber Masken verlinken können (siehe
+//! **Passes** liegen in einer eigenen Liste unter den Ebenen: Bild-, Vektor- und
+//! Generatorebenen, die nicht im Bild erscheinen, auf die aber Masken verlinken können (siehe
 //! [`crate::mask::PassLink`]). Pfade in diese Liste beginnen mit [`PASSES`].
 //!
 //! **Bildebenen verlieren nie Genauigkeit:** Sie behalten ihre Pixel mindestens in der
@@ -31,7 +31,6 @@ use crate::generators::Generator;
 use crate::mask::Mask;
 use crate::params::Values;
 use crate::raster::{BitDepth, Raster, ViewTransform};
-use crate::rng;
 use crate::vector::VectorShape;
 
 pub type LayerId = u64;
@@ -98,12 +97,10 @@ pub enum LayerKind {
     Generator {
         generator: &'static dyn Generator,
         values: Values,
-        seed: u64,
     },
     Effect {
         effect: &'static dyn Effect,
         values: Values,
-        seed: u64,
         adjustment: bool,
         /// Pass als zusätzliche Eingabe (nur Effekte mit `uses_pass`, z. B. Displace).
         link: Option<crate::mask::PassLink>,
@@ -168,7 +165,6 @@ impl Layer {
             LayerKind::Generator {
                 generator,
                 values: Values::defaults(generator.params()),
-                seed: rng::fresh_seed(),
             },
         )
     }
@@ -179,7 +175,6 @@ impl Layer {
             LayerKind::Effect {
                 effect,
                 values: Values::defaults(effect.params()),
-                seed: rng::fresh_seed(),
                 adjustment,
                 link: None,
             },
@@ -190,9 +185,12 @@ impl Layer {
         Self::with_kind(name, LayerKind::Vector(shape))
     }
 
-    /// Darf in die Passes (Bild- und Vektorebenen)?
+    /// Darf in die Passes (Bild-, Vektor- und Generatorebenen)?
     pub fn can_be_pass(&self) -> bool {
-        matches!(self.kind, LayerKind::Image(_) | LayerKind::Vector(_))
+        matches!(
+            self.kind,
+            LayerKind::Image(_) | LayerKind::Vector(_) | LayerKind::Generator { .. }
+        )
     }
 
     pub fn container(
@@ -246,30 +244,26 @@ impl Layer {
                 LayerKind::Generator {
                     generator: g1,
                     values: v1,
-                    seed: s1,
                 },
                 LayerKind::Generator {
                     generator: g2,
                     values: v2,
-                    seed: s2,
                 },
-            ) => g1.id() == g2.id() && v1 == v2 && s1 == s2,
+            ) => g1.id() == g2.id() && v1 == v2,
             (
                 LayerKind::Effect {
                     effect: e1,
                     values: v1,
-                    seed: s1,
                     adjustment: a1,
                     link: l1,
                 },
                 LayerKind::Effect {
                     effect: e2,
                     values: v2,
-                    seed: s2,
                     adjustment: a2,
                     link: l2,
                 },
-            ) => e1.id() == e2.id() && v1 == v2 && s1 == s2 && a1 == a2 && l1 == l2,
+            ) => e1.id() == e2.id() && v1 == v2 && a1 == a2 && l1 == l2,
             (LayerKind::Container(a), LayerKind::Container(b)) => a.same(b),
             (LayerKind::Vector(a), LayerKind::Vector(b)) => a == b,
             _ => false,
@@ -410,6 +404,16 @@ pub struct Row {
     pub hidden: bool,
 }
 
+/// Wo eine gezogene Ebene landet (Ebenenpanel, Drag & Drop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropAt {
+    /// Über diese Ebene (in der Liste oben = darüber angezeigt).
+    Above(LayerId),
+    Below(LayerId),
+    /// In diesen Container, ganz oben hinein.
+    Into(LayerId),
+}
+
 /// Alles, was das Bild ausmacht – und was Undo wiederherstellt.
 #[derive(Clone)]
 pub struct StackState {
@@ -419,7 +423,8 @@ pub struct StackState {
     pub depth: BitDepth,
     /// Unten zuerst.
     pub layers: Vec<Layer>,
-    /// Nicht angezeigte Bild- und Vektorebenen, auf die Masken verlinken (unten zuerst).
+    /// Nicht angezeigte Bild-, Vektor- und Generatorebenen, auf die Masken verlinken (unten
+    /// zuerst).
     pub passes: Vec<Layer>,
 }
 
@@ -766,6 +771,65 @@ impl StackState {
         true
     }
 
+    /// Ebene `id` an eine andere Stelle ziehen. Eine Gruppenebene nimmt ihre Effekte mit und
+    /// landet nie mitten in einer anderen Gruppe; ein Effekt landet genau dort (und gehört dann
+    /// zur Gruppe darunter). In die Passes dürfen nur Bild-, Vektor-
+    /// und Generatorebenen.
+    /// Gibt zurück, ob sich etwas geändert hat.
+    pub fn move_to(&mut self, id: LayerId, drop: DropAt) -> bool {
+        let target = match drop {
+            DropAt::Above(t) | DropAt::Below(t) | DropAt::Into(t) => t,
+        };
+        // Nicht auf sich selbst und nicht in sich hinein
+        if target == id || self.ancestors(target).contains(&id) {
+            return false;
+        }
+        let (Some(path), Some(tpath)) = (self.path_of(id), self.path_of(target)) else {
+            return false;
+        };
+        let (&last, parent) = path.split_last().expect("Pfad nicht leer");
+        let range = unit_of(self.list(parent), last);
+        let into_passes = tpath[0] == PASSES;
+        if into_passes && (range.len() != 1 || !self.layer(id).is_some_and(Layer::can_be_pass)) {
+            return false;
+        }
+        if let DropAt::Into(_) = drop {
+            if self.layer(target).and_then(Layer::as_container).is_none() {
+                return false;
+            }
+        }
+        let is_head = self.layer(id).is_some_and(Layer::is_group_head);
+        let unit: Vec<Layer> = self.list_mut(parent).drain(range).collect();
+        // Ziel nach dem Herausnehmen neu suchen (Indizes können sich verschoben haben)
+        let tpath = self.path_of(target).expect("Ziel ist noch da");
+        let (&tlast, tparent) = tpath.split_last().expect("Pfad nicht leer");
+        match drop {
+            DropAt::Into(_) => {
+                if let LayerKind::Container(c) = &mut self.list_mut(tparent)[tlast].kind {
+                    c.children.extend(unit);
+                }
+            }
+            DropAt::Above(_) | DropAt::Below(_) => {
+                let above = matches!(drop, DropAt::Above(_));
+                let list = self.list(tparent);
+                let group = if is_head && !into_passes {
+                    group_of(list, tlast)
+                } else {
+                    None
+                };
+                let at = match (group, above) {
+                    (Some(g), true) => g.end,
+                    (Some(g), false) => g.start,
+                    (None, true) => tlast + 1,
+                    (None, false) => tlast,
+                };
+                self.list_mut(tparent).splice(at..at, unit);
+            }
+        }
+        self.conform();
+        true
+    }
+
     /// Die Container, in denen Ebene `id` liegt (außen zuerst).
     pub fn ancestors(&self, id: LayerId) -> Vec<LayerId> {
         let Some(path) = self.path_of(id).filter(|p| p[0] != PASSES) else {
@@ -1031,16 +1095,20 @@ mod tests {
     }
 
     #[test]
-    fn passes_hold_image_and_vector_layers() {
+    fn passes_hold_image_vector_and_generator_layers() {
         let (a, b) = (img(), Layer::effect(&Invert, false));
         let (a_id, b_id) = (a.id, b.id);
         let v = Layer::vector("v", crate::vector::VectorShape::new([1.0; 4]));
         let v_id = v.id;
-        let mut s = stack(vec![a, b, v]);
+        let g = Layer::generator(crate::generators::GENERATORS[1]);
+        let g_id = g.id;
+        let mut s = stack(vec![a, b, v, g]);
         assert!(!s.move_to_passes(b_id), "effects can't be passes");
+        assert!(s.move_to_passes(g_id), "generators can be passes");
+        assert!(s.move_from_passes(g_id, None));
         assert!(s.move_to_passes(a_id));
         assert!(s.move_to_passes(v_id));
-        assert_eq!(s.layers.len(), 1);
+        assert_eq!(s.layers.len(), 2);
         assert_eq!(s.path_of(v_id), Some(vec![PASSES, 1]));
         assert!(s.is_pass(a_id) && s.layer(a_id).is_some() && s.is_shown(a_id));
         assert_eq!(s.depth_of(a_id), s.depth);
@@ -1056,6 +1124,49 @@ mod tests {
         assert!(s.move_from_passes(v_id, None));
         assert_eq!(s.layers.last().map(|l| l.id), Some(v_id));
         assert!(s.remove_layer(a_id).is_some());
+    }
+
+    #[test]
+    fn dragging_layers_keeps_groups_together() {
+        let (a, fx, b) = (img(), Layer::effect(&Invert, false), img());
+        let (a_id, fx_id, b_id) = (a.id, fx.id, b.id);
+        let c = Layer::container("c", None, Vec::new());
+        let c_id = c.id;
+        // Unten zuerst: a (+ fx), b, c
+        let mut s = stack(vec![a, fx, b, c]);
+        // a samt Effekt über b ziehen
+        assert!(s.move_to(a_id, DropAt::Above(b_id)));
+        let order: Vec<_> = s.layers.iter().map(|l| l.id).collect();
+        assert_eq!(order, vec![b_id, a_id, fx_id, c_id]);
+        // Gruppe landet nicht zwischen a und seinem Effekt
+        assert!(s.move_to(b_id, DropAt::Below(fx_id)));
+        let order: Vec<_> = s.layers.iter().map(|l| l.id).collect();
+        assert_eq!(
+            order,
+            vec![b_id, a_id, fx_id, c_id],
+            "b stays below a's group"
+        );
+        // Ein Effekt wandert allein zu einer anderen Gruppe
+        assert!(s.move_to(fx_id, DropAt::Above(b_id)));
+        assert_eq!(s.layers[1].id, fx_id);
+        // In einen Container hinein, nicht in sich selbst
+        assert!(s.move_to(a_id, DropAt::Into(c_id)));
+        assert_eq!(s.path_of(a_id), Some(vec![2, 0]));
+        assert!(!s.move_to(c_id, DropAt::Into(c_id)));
+        assert!(!s.move_to(b_id, DropAt::Into(a_id)), "not a container");
+        // Aus dem Container heraus
+        assert!(s.move_to(a_id, DropAt::Above(c_id)));
+        assert_eq!(s.layers.last().map(|l| l.id), Some(a_id));
+        // Passes: nur Bild-, Vektor- und Generatorebenen
+        assert!(s.move_to_passes(b_id));
+        assert!(
+            !s.move_to(fx_id, DropAt::Above(b_id)),
+            "effects can't be passes"
+        );
+        assert!(s.move_to(a_id, DropAt::Below(b_id)));
+        assert!(s.is_pass(a_id));
+        assert!(s.move_to(a_id, DropAt::Above(c_id)), "back to the layers");
+        assert!(!s.is_pass(a_id));
     }
 
     #[test]

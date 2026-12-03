@@ -148,9 +148,10 @@ impl Tool for Lasso {
             self.points.clear();
             self.done = false;
         }
-        let far_enough = self.points.last().map_or(true, |l| {
-            (l[0] - pos[0]).abs() + (l[1] - pos[1]).abs() >= 1.0
-        });
+        let far_enough = self
+            .points
+            .last()
+            .is_none_or(|l| (l[0] - pos[0]).abs() + (l[1] - pos[1]).abs() >= 1.0);
         if far_enough {
             self.points.push(pos);
         }

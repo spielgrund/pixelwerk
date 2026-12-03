@@ -2,7 +2,7 @@
 name = "pixelwerk"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 description = "Plattformübergreifendes Bildbearbeitungstool"
 license = "MIT"
 
@@ -10,7 +10,7 @@ license = "MIT"
 # GUI: egui/eframe läuft nativ auf Windows, macOS und Linux (X11 + Wayland)
 eframe = { version = "0.29", features = ["persistence"] }
 # Laden/Speichern/Bildoperationen (8/16 Bit: PNG, TIFF · 32 Bit Float: OpenEXR, HDR)
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff", "ico", "exr", "hdr", "rayon"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff", "ico", "exr", "hdr", "tga", "pnm", "dds", "qoi", "ff", "avif", "rayon"] }
 # Parallele Pixelschleifen
 rayon = "1"
 # Native Datei-Dialoge auf allen Plattformen
@@ -24,6 +24,12 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 thread-priority = "1"
 # Zwischenablage des Systems (Bilder mit anderen Programmen austauschen)
 arboard = "3"
+# Weitere Formate: Photoshop (mit Ebenen), SVG, macOS-Icons, PCX, JPEG XL
+psd = "0.3"
+resvg = "0.45"
+icns = "0.3"
+pcx = "0.2"
+jxl-oxide = "0.12"
 
 # Bildverarbeitung ist im Debug-Build sehr langsam – Abhängigkeiten trotzdem optimieren.
 [profile.dev.package."*"]

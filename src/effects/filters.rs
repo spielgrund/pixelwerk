@@ -344,7 +344,7 @@ impl Effect for Blur {
             _ => r.ceil() as u32 + 2,
         }
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, at: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, at: At) -> Raster {
         let img = Linear::of(src);
         let soft = blur_by_type(&img, v, at);
         mix_channels(&img, &soft, v.choice("channel")).into_raster(src)
@@ -357,10 +357,8 @@ pub struct Sharpen;
 
 static SHARPEN_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
     vec![
-        Param::choice("mode", "Mode", &["Sharpen", "Unsharp mask", "Clarity"], 1).tip(
-            "Sharpen: the direct neighbours · Unsharp mask: with radius and threshold · \
-             Clarity: local contrast in the midtones",
-        ),
+        Param::choice("mode", "Mode", &["Sharpen", "Unsharp mask"], 1)
+            .tip("Sharpen: the direct neighbours · Unsharp mask: with radius and threshold"),
         Param::slider("amount", "Strength", -300.0, 500.0, 100.0)
             .unit(" %")
             .tip("Negative: the details are weakened instead of strengthened"),
@@ -368,11 +366,11 @@ static SHARPEN_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
             .unit(" px")
             .decimals(1)
             .logarithmic()
-            .tip("For unsharp mask; clarity works eightfold"),
+            .tip("For unsharp mask"),
         Param::slider("threshold", "Threshold", 0.0, 128.0, 0.0)
             .tip("Smaller brightness differences stay unsharpened, e.g. noise"),
         Param::choice("channels", "Channels", &["RGB", "Brightness only"], 0)
-            .tip("Brightness only sharpens without color fringes; clarity always works on the brightness"),
+            .tip("Brightness only sharpens without color fringes"),
     ]
 });
 
@@ -389,15 +387,14 @@ impl Effect for Sharpen {
     fn margin(&self, v: &Values) -> u32 {
         match v.choice("mode") {
             0 => 2,
-            2 => blur_margin(v.num("radius") * 8.0),
             _ => blur_margin(v.num("radius")),
         }
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         let mode = v.choice("mode");
         let k = v.num("amount") / 100.0;
         let threshold = v.num("threshold") / 255.0;
-        let luma_only = mode == 2 || v.choice("channels") == 1;
+        let luma_only = v.choice("channels") == 1;
         let img = Linear::of(src);
         let soft = match mode {
             // Die vier direkten Nachbarn
@@ -411,7 +408,6 @@ impl Effect for Sharpen {
                 ];
                 std::array::from_fn(|i| n.iter().map(|p| p[i]).sum::<f32>() / 4.0)
             }),
-            2 => img.blur(v.num("radius") * 8.0),
             _ => img.blur(v.num("radius")),
         };
         let out = img.map(|x, y| {
@@ -422,17 +418,10 @@ impl Effect for Sharpen {
             if crate::raster::linear_to_srgb(dl.abs()) < threshold {
                 return [o[0], o[1], o[2], o[3]];
             }
-            // Klarheit: am stärksten in den Mitteltönen
-            let w = if mode == 2 {
-                let l = crate::raster::linear_to_srgb(luma(o) / o[3].max(1e-6)).clamp(0.0, 1.0);
-                1.0 - (2.0 * l - 1.0).powi(2)
-            } else {
-                1.0
-            };
             let mut p = [o[0], o[1], o[2], o[3]];
             for c in 0..3 {
                 let delta = if luma_only { dl } else { d[c] };
-                p[c] = (p[c] + delta * k * w).max(0.0);
+                p[c] = (p[c] + delta * k).max(0.0);
             }
             p
         });
@@ -474,7 +463,7 @@ impl Effect for Structure {
     fn margin(&self, _: &Values) -> u32 {
         blur_margin(CLARITY_SIGMA.max(HAZE_SIGMA))
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, _: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, _: At) -> Raster {
         use crate::raster::{linear_to_srgb, srgb_to_linear};
         let structure = v.num("structure") / 100.0;
         let clarity = v.num("clarity") / 100.0;
@@ -565,7 +554,7 @@ impl Effect for Pixelate {
     fn margin(&self, v: &Values) -> u32 {
         v.num("size").round() as u32
     }
-    fn apply(&self, src: &Raster, v: &Values, _: u64, at: At) -> Raster {
+    fn apply(&self, src: &Raster, v: &Values, at: At) -> Raster {
         let size = (v.num("size").round() as usize).max(1);
         let img = Linear::of(src);
         let (ox, oy) = (at.origin[0] as usize, at.origin[1] as usize);
@@ -625,17 +614,10 @@ impl Effect for Displace {
     fn margin(&self, v: &Values) -> u32 {
         v.num("amount").abs().ceil() as u32 + 2
     }
-    fn apply(&self, src: &Raster, v: &Values, seed: u64, at: At) -> Raster {
-        self.apply_with_pass(src, None, v, seed, at)
+    fn apply(&self, src: &Raster, v: &Values, at: At) -> Raster {
+        self.apply_with_pass(src, None, v, at)
     }
-    fn apply_with_pass(
-        &self,
-        src: &Raster,
-        pass: Option<&[f32]>,
-        v: &Values,
-        _: u64,
-        _: At,
-    ) -> Raster {
+    fn apply_with_pass(&self, src: &Raster, pass: Option<&[f32]>, v: &Values, _: At) -> Raster {
         let Some(pass) = pass else {
             return src.clone();
         };
@@ -683,17 +665,10 @@ impl Effect for VariableBlur {
     fn margin(&self, v: &Values) -> u32 {
         blur_margin(v.num("sigma"))
     }
-    fn apply(&self, src: &Raster, v: &Values, seed: u64, at: At) -> Raster {
-        self.apply_with_pass(src, None, v, seed, at)
+    fn apply(&self, src: &Raster, v: &Values, at: At) -> Raster {
+        self.apply_with_pass(src, None, v, at)
     }
-    fn apply_with_pass(
-        &self,
-        src: &Raster,
-        pass: Option<&[f32]>,
-        v: &Values,
-        _: u64,
-        _: At,
-    ) -> Raster {
+    fn apply_with_pass(&self, src: &Raster, pass: Option<&[f32]>, v: &Values, _: At) -> Raster {
         let max = v.num("sigma");
         let invert = v.bool("invert");
         let img = Linear::of(src);
@@ -739,15 +714,15 @@ mod tests {
         let mut v = Values::defaults(Displace.params());
         v.set("amount", Value::Num(4.0));
         // Ohne Pass: unverändert
-        let same = Displace.apply_with_pass(&src, None, &v, 0, At::whole(&src));
+        let same = Displace.apply_with_pass(&src, None, &v, At::whole(&src));
         assert!(same.region_eq(&src, 0, 0, 20, 6));
         // Weißer Pass: alles liest 4 px weiter rechts → Kante wandert nach links
         let white = vec![1.0; 20 * 6];
-        let out = Displace.apply_with_pass(&src, Some(&white), &v, 0, At::whole(&src));
+        let out = Displace.apply_with_pass(&src, Some(&white), &v, At::whole(&src));
         assert!(out.color_at(7, 0)[0] > 0.9, "edge moved left");
         // Grauer Pass (50 %): bleibt
         let gray = vec![0.5; 20 * 6];
-        let out = Displace.apply_with_pass(&src, Some(&gray), &v, 0, At::whole(&src));
+        let out = Displace.apply_with_pass(&src, Some(&gray), &v, At::whole(&src));
         assert!(out.region_eq(&src, 0, 0, 20, 6));
     }
 
@@ -756,10 +731,10 @@ mod tests {
         let src = stripes();
         let v = Values::defaults(VariableBlur.params());
         let black = vec![0.0; 20 * 6];
-        let sharp = VariableBlur.apply_with_pass(&src, Some(&black), &v, 0, At::whole(&src));
+        let sharp = VariableBlur.apply_with_pass(&src, Some(&black), &v, At::whole(&src));
         assert!(sharp.region_eq(&src, 0, 0, 20, 6));
         let white = vec![1.0; 20 * 6];
-        let soft = VariableBlur.apply_with_pass(&src, Some(&white), &v, 0, At::whole(&src));
+        let soft = VariableBlur.apply_with_pass(&src, Some(&white), &v, At::whole(&src));
         let edge = soft.color_at(9, 3)[0];
         assert!(edge > 0.1 && edge < 0.9, "{edge}");
     }
@@ -774,7 +749,7 @@ mod tests {
             let mut v = Values::defaults(Blur.params());
             v.set("type", Value::Choice(ty));
             v.set("radius", Value::Num(4.0));
-            let full = Blur.apply(&src, &v, 0, At::whole(&src));
+            let full = Blur.apply(&src, &v, At::whole(&src));
             assert!(
                 !full.region_eq(&src, 0, 0, 40, 30),
                 "type {ty} changes the picture"
@@ -791,7 +766,7 @@ mod tests {
                 origin: [outer.x, outer.y],
                 canvas: [40, 30],
             };
-            let part = Blur.apply(&src.crop_region(outer), &v, 0, at);
+            let part = Blur.apply(&src.crop_region(outer), &v, at);
             let part = part.crop(inner.x - outer.x, inner.y - outer.y, inner.w, inner.h);
             assert!(
                 full.crop_region(inner)
@@ -802,7 +777,7 @@ mod tests {
         // Nur ein Kanal: die anderen bleiben scharf
         let mut v = Values::defaults(Blur.params());
         v.set("channel", Value::Choice(1));
-        let out = Blur.apply(&src, &v, 0, At::whole(&src));
+        let out = Blur.apply(&src, &v, At::whole(&src));
         let changed = |c: usize| {
             (0..40).any(|x| (out.color_at(x, 2)[c] - src.color_at(x, 2)[c]).abs() > 0.05)
         };
@@ -815,10 +790,10 @@ mod tests {
             let v = if x < 10 { 0.3 } else { 0.7 };
             [v, v, v, 1.0]
         });
-        for mode in 0..3 {
+        for mode in 0..2 {
             let mut v = Values::defaults(Sharpen.params());
             v.set("mode", Value::Choice(mode));
-            let out = Sharpen.apply(&src, &v, 0, At::whole(&src));
+            let out = Sharpen.apply(&src, &v, At::whole(&src));
             assert!(
                 out.color_at(9, 3)[0] < 0.29,
                 "mode {mode}: dark side darker"
@@ -838,12 +813,12 @@ mod tests {
         });
         let v0 = Values::defaults(Structure.params());
         assert!(Structure
-            .apply(&src, &v0, 0, At::whole(&src))
+            .apply(&src, &v0, At::whole(&src))
             .region_eq(&src, 0, 0, 60, 20));
         for key in ["structure", "clarity"] {
             let mut v = v0.clone();
             v.set(key, Value::Num(100.0));
-            let out = Structure.apply(&src, &v, 0, At::whole(&src));
+            let out = Structure.apply(&src, &v, At::whole(&src));
             assert!(out.color_at(29, 10)[0] < 0.39, "{key}");
             assert!(out.color_at(30, 10)[0] > 0.61, "{key}");
         }
@@ -852,12 +827,12 @@ mod tests {
         let mut v = v0.clone();
         v.set("dehaze", Value::Num(80.0));
         let out = Structure
-            .apply(&hazy, &v, 0, At::whole(&hazy))
+            .apply(&hazy, &v, At::whole(&hazy))
             .color_at(10, 10);
         assert!(out[0] < 0.7 && out[2] - out[0] > 0.15, "{out:?}");
         v.set("dehaze", Value::Num(-80.0));
         let foggy = Structure
-            .apply(&hazy, &v, 0, At::whole(&hazy))
+            .apply(&hazy, &v, At::whole(&hazy))
             .color_at(10, 10);
         assert!(foggy[2] - foggy[0] < 0.15, "{foggy:?}");
     }
@@ -869,7 +844,7 @@ mod tests {
         });
         let mut v = Values::defaults(Pixelate.params());
         v.set("size", Value::Num(4.0));
-        let out = Pixelate.apply(&src, &v, 0, At::whole(&src));
+        let out = Pixelate.apply(&src, &v, At::whole(&src));
         assert_eq!(out.color_at(0, 0), out.color_at(3, 3));
         assert_ne!(out.color_at(3, 3), out.color_at(4, 4));
     }
