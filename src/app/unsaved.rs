@@ -1,5 +1,6 @@
-//! Nachfragen, bevor ungespeicherte Änderungen verloren gehen: beim Schließen des Fensters,
-//! beim Öffnen eines anderen Bildes oder Projekts und bei „Neu“.
+//! Nachfragen, bevor ungespeicherte Änderungen verloren gehen: beim Schließen eines Tabs und
+//! des Fensters (dann für jedes geänderte Dokument nacheinander). Öffnen und „Neu“ legen
+//! einen neuen Tab an und verlieren nichts.
 
 use std::path::PathBuf;
 
@@ -10,20 +11,17 @@ use super::EditorApp;
 /// Was nach der Nachfrage passieren soll.
 #[derive(Clone)]
 pub(super) enum Pending {
-    /// Fenster schließen.
+    /// Fenster schließen (der aktive Tab ist der nächste mit Änderungen).
     Close,
-    /// Datei öffnen; `None`: erst den Öffnen-Dialog zeigen.
-    Open(Option<PathBuf>),
-    /// Dialog „Neues Bild“ zeigen.
-    New,
+    /// Aktiven Tab schließen.
+    CloseTab,
 }
 
 impl Pending {
     fn verb(&self) -> &'static str {
         match self {
-            Pending::Close => "closing",
-            Pending::Open(_) => "opening another file",
-            Pending::New => "creating a new image",
+            Pending::Close => "quitting",
+            Pending::CloseTab => "closing it",
         }
     }
 }
@@ -31,6 +29,11 @@ impl Pending {
 impl EditorApp {
     fn has_unsaved_changes(&self) -> bool {
         self.doc.as_ref().is_some_and(|d| d.is_dirty())
+    }
+
+    /// Irgendein offenes Dokument mit ungespeicherten Änderungen?
+    fn any_unsaved_changes(&self) -> bool {
+        self.has_unsaved_changes() || self.first_dirty_tab().is_some()
     }
 
     /// Ausführen – oder erst nachfragen, wenn es ungespeicherte Änderungen gibt.
@@ -44,26 +47,37 @@ impl EditorApp {
 
     fn proceed(&mut self, action: Pending) {
         match action {
-            Pending::Close => self.close_now = true,
-            Pending::Open(Some(path)) => self.open_path(&path),
-            Pending::Open(None) => self.open_dialog_now(),
-            Pending::New => self.open_new_dialog_now(),
+            Pending::CloseTab => self.close_active_tab_now(),
+            Pending::Close => {
+                // Dieses Dokument ist erledigt; weiter mit dem nächsten geänderten
+                if self.first_dirty_tab().is_none() {
+                    self.close_now = true;
+                    return;
+                }
+                self.close_active_tab_now();
+                if !self.has_unsaved_changes() {
+                    if let Some(i) = self.first_dirty_tab() {
+                        self.activate_tab(i);
+                    }
+                }
+                self.unsaved_prompt = Some(Pending::Close);
+            }
         }
     }
 
     /// Strg+O, File ▸ Open.
     pub(super) fn open_dialog(&mut self) {
-        self.guard(Pending::Open(None));
+        self.open_dialog_now();
     }
 
     /// Strg+N, File ▸ New.
     pub(super) fn open_new_dialog(&mut self) {
-        self.guard(Pending::New);
+        self.open_new_dialog_now();
     }
 
-    /// Eine Datei öffnen, die das aktuelle Dokument ersetzt (z. B. per Drag & Drop).
+    /// Eine Datei in einem neuen Tab öffnen (z. B. per Drag & Drop oder „Open recent“).
     pub(super) fn request_open(&mut self, path: PathBuf) {
-        self.guard(Pending::Open(Some(path)));
+        self.open_path(&path);
     }
 
     /// Fenster soll schließen: bei ungespeicherten Änderungen abfangen und nachfragen.
@@ -76,9 +90,14 @@ impl EditorApp {
         }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
-            && self.has_unsaved_changes()
+            && self.any_unsaved_changes()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.has_unsaved_changes() {
+                if let Some(i) = self.first_dirty_tab() {
+                    self.activate_tab(i);
+                }
+            }
             self.unsaved_prompt = Some(Pending::Close);
         }
     }

@@ -1,4 +1,5 @@
-//! Generatoren: erzeugen ein Bild in Leinwandgröße (Farbfläche, Verlauf, Rauschen …).
+//! Generatoren: erzeugen ein Bild in Leinwandgröße (Farbfläche, Verlauf, Rauschen, Muster,
+//! Zellen …).
 //! Eine Generator-Ebene verhält sich sonst wie eine Bildebene: Effekte darüber wirken auf sie.
 
 use std::sync::LazyLock;
@@ -16,7 +17,7 @@ pub trait Generator: Send + Sync {
     fn generate(&self, width: u32, height: u32, depth: BitDepth, v: &Values) -> Raster;
 }
 
-pub static GENERATORS: &[&dyn Generator] = &[&SolidColor, &Gradient, &Noise];
+pub static GENERATORS: &[&dyn Generator] = &[&SolidColor, &Gradient, &Noise, &Pattern, &Cells];
 
 pub fn by_id(id: &str) -> Option<&'static dyn Generator> {
     GENERATORS.iter().copied().find(|g| g.id() == id)
@@ -203,6 +204,153 @@ impl Generator for Noise {
     }
 }
 
+/// Mittel aus `n`×`n` Proben pro Pixel (kantenglatte Muster).
+fn supersample(n: u32, x: u32, y: u32, f: impl Fn(f32, f32) -> f32) -> f32 {
+    let mut sum = 0.0;
+    for j in 0..n {
+        for i in 0..n {
+            sum += f(
+                x as f32 + (i as f32 + 0.5) / n as f32,
+                y as f32 + (j as f32 + 0.5) / n as f32,
+            );
+        }
+    }
+    sum / (n * n) as f32
+}
+
+fn mix_colors(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t)
+}
+
+pub struct Pattern;
+
+static PATTERN_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    vec![
+        Param::choice("shape", "Shape", &["Checker", "Stripes", "Dots", "Grid"], 0),
+        Param::color("color1", "Color 1", [0.0, 0.0, 0.0, 1.0]),
+        Param::color("color2", "Color 2", [1.0, 1.0, 1.0, 1.0]),
+        Param::slider("size", "Size", 2.0, 1000.0, 50.0)
+            .unit(" px")
+            .logarithmic()
+            .tip("Width of one tile"),
+        Param::slider("width", "Width", 1.0, 99.0, 50.0)
+            .unit(" %")
+            .tip("Stripes: share of color 2 – Dots: diameter – Grid: line width"),
+        Param::slider("angle", "Angle", -180.0, 180.0, 0.0).unit("°"),
+    ]
+});
+
+impl Generator for Pattern {
+    fn id(&self) -> &'static str {
+        "pattern"
+    }
+    fn name(&self) -> &'static str {
+        "Pattern"
+    }
+    fn params(&self) -> &'static [Param] {
+        &PATTERN_PARAMS
+    }
+    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values) -> Raster {
+        let (c1, c2) = (v.color("color1"), v.color("color2"));
+        let size = v.num("size").max(1.0);
+        let width = v.num("width") / 100.0;
+        let shape = v.choice("shape");
+        let (sin, cos) = v.num("angle").to_radians().sin_cos();
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        // Anteil von Farbe 2 an einem Punkt (in Kacheln, gedreht um die Bildmitte)
+        let at = |px: f32, py: f32| -> f32 {
+            let (dx, dy) = (px - cx, py - cy);
+            let u = (dx * cos + dy * sin) / size;
+            let v = (-dx * sin + dy * cos) / size;
+            let (fu, fv) = (u - u.floor(), v - v.floor());
+            let on = match shape {
+                0 => (u.floor() + v.floor()).rem_euclid(2.0) >= 1.0,
+                1 => fu < width,
+                2 => (fu - 0.5).powi(2) + (fv - 0.5).powi(2) < (width / 2.0).powi(2),
+                _ => fu < width || fv < width,
+            };
+            on as u8 as f32
+        };
+        Raster::from_fn(w, h, depth, |x, y| {
+            mix_colors(c1, c2, supersample(4, x, y, at))
+        })
+    }
+}
+
+pub struct Cells;
+
+static CELLS_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    vec![
+        Param::choice("look", "Look", &["Distance", "Edges", "Flat"], 0)
+            .tip("Distance: bright away from the cell centers – Edges: lines between the cells – Flat: one gray per cell"),
+        Param::slider("size", "Size", 4.0, 1000.0, 80.0)
+            .unit(" px")
+            .logarithmic(),
+        Param::slider("jitter", "Irregularity", 0.0, 100.0, 100.0)
+            .unit(" %")
+            .tip("0 %: a regular grid"),
+        Param::slider("edge", "Edge width", 1.0, 50.0, 4.0)
+            .unit(" px")
+            .tip("Only for Edges"),
+        Param::slider("variation", "Variation", 0.0, 100.0, 0.0)
+            .tip("Another pattern with the same look"),
+    ]
+});
+
+impl Generator for Cells {
+    fn id(&self) -> &'static str {
+        "cells"
+    }
+    fn name(&self) -> &'static str {
+        "Cells"
+    }
+    fn params(&self) -> &'static [Param] {
+        &CELLS_PARAMS
+    }
+    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values) -> Raster {
+        let size = v.num("size").max(1.0);
+        let jitter = v.num("jitter") / 100.0;
+        let edge = v.num("edge") / size;
+        let look = v.choice("look");
+        let seed = v.num("variation") as u64;
+        let point = |i: i32, j: i32| -> [f32; 2] {
+            let (a, b) = (i as u32, j as u32);
+            [
+                i as f32 + 0.5 + (rng::unit(rng::stream(seed, 1), a, b) - 0.5) * jitter,
+                j as f32 + 0.5 + (rng::unit(rng::stream(seed, 2), a, b) - 0.5) * jitter,
+            ]
+        };
+        let at = |px: f32, py: f32| -> f32 {
+            let (u, v) = (px / size, py / size);
+            let (ci, cj) = (u.floor() as i32, v.floor() as i32);
+            // Nächster und zweitnächster Zellpunkt
+            let (mut f1, mut f2, mut cell) = (f32::MAX, f32::MAX, (0, 0));
+            for j in cj - 1..=cj + 1 {
+                for i in ci - 1..=ci + 1 {
+                    let p = point(i, j);
+                    let d = ((p[0] - u).powi(2) + (p[1] - v).powi(2)).sqrt();
+                    if d < f1 {
+                        (f2, f1, cell) = (f1, d, (i, j));
+                    } else if d < f2 {
+                        f2 = d;
+                    }
+                }
+            }
+            match look {
+                0 => (f1 / 0.75).min(1.0),
+                // Abstand zur Grenze zweier Zellen ≈ (f2 − f1) / 2
+                1 => (((f2 - f1) / 2.0) >= edge / 2.0) as u8 as f32,
+                _ => rng::unit(rng::stream(seed, 3), cell.0 as u32, cell.1 as u32),
+            }
+        };
+        let samples = if look == 0 { 1 } else { 3 };
+        Raster::from_fn(w, h, depth, |x, y| {
+            let g = supersample(samples, x, y, at);
+            [g, g, g, 1.0]
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +365,49 @@ mod tests {
                 assert!(r.region_eq(&g.generate(13, 5, d, &v), 0, 0, 13, 5));
             }
         }
+    }
+
+    #[test]
+    fn patterns_alternate_between_their_two_colors() {
+        use crate::params::Value;
+        let mut v = Values::defaults(Pattern.params());
+        v.set("size", Value::Num(10.0));
+        let r = Pattern.generate(40, 40, BitDepth::U16, &v);
+        // Schachbrett um die Bildmitte: Nachbarkacheln verschieden, schwarz/weiß
+        let (a, b) = (r.color_at(25, 25), r.color_at(35, 25));
+        assert!(
+            a[0] < 0.01 && b[0] > 0.99 || a[0] > 0.99 && b[0] < 0.01,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(r.color_at(25, 25), r.color_at(35, 35));
+        // Punkte: Mitte einer Kachel Farbe 2, Ecke Farbe 1
+        v.set("shape", Value::Choice(2));
+        let r = Pattern.generate(40, 40, BitDepth::U16, &v);
+        assert!(r.color_at(25, 25)[0] > 0.99 && r.color_at(20, 20)[0] < 0.5);
+    }
+
+    #[test]
+    fn cells_have_edges_and_flat_areas() {
+        use crate::params::Value;
+        let mut v = Values::defaults(Cells.params());
+        v.set("size", Value::Num(16.0));
+        v.set("look", Value::Choice(1));
+        let r = Cells.generate(64, 64, BitDepth::U8, &v);
+        let dark = (0..64 * 64)
+            .filter(|i| r.color_at(i % 64, i / 64)[0] < 0.5)
+            .count();
+        assert!(
+            (64 * 64 / 20..64 * 64 / 2).contains(&dark),
+            "edges cover {dark} px"
+        );
+        v.set("look", Value::Choice(2));
+        let flat = Cells.generate(64, 64, BitDepth::U8, &v);
+        let grays: std::collections::HashSet<u8> = (0..64 * 64)
+            .map(|i| (flat.color_at(i % 64, i / 64)[0] * 255.0) as u8)
+            .collect();
+        assert!(grays.len() > 8, "{} grays", grays.len());
+        v.set("variation", Value::Num(1.0));
+        assert!(!flat.region_eq(&Cells.generate(64, 64, BitDepth::U8, &v), 0, 0, 64, 64));
     }
 
     #[test]

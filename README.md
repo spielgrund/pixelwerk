@@ -42,13 +42,14 @@ src/
 ├── app.rs           Menüs, Werkzeuge, Ebenenpanel, Statusleiste, Dialoge, Shortcuts
 ├── app/             frame.rs (Transformieren, Freistellen, Größen-Dialoge),
 │                    clipboard.rs (Zwischenablage), search.rs (Schnellsuche),
-│                    shortcuts.rs (Tastenkürzel, shortcuts.txt)
+│                    shortcuts.rs (Tastenkürzel, shortcuts.txt), tabs.rs (Tabs),
+│                    unsaved.rs (Nachfrage bei Änderungen), svg.rs (SVG-Größe)
 ├── canvas.rs        Bildanzeige als Textur, Zoom/Pan, Maus → Bildkoordinaten
 ├── document.rs      Geöffnetes Projekt: Ebenen, Auswahl, Undo-Logik
 ├── layers.rs        Ebenenbaum: Gruppen, Container, verschieben, löschen, duplizieren
 ├── mask.rs          Ebenenmasken: Graustufen-Map, Dichte, weiche Kante
 ├── selection.rs     Auswahl: Formen, Zauberstab, verrechnen, verändern, Ameisenlinie
-├── vector.rs        Vektorebenen: Bezier-Pfade, teilen, füllen, rastern
+├── vector.rs        Vektorebenen: Bezier-Pfade, teilen, füllen, Kontur, Auswahl → Pfad
 ├── geometry.rs      Leinwand-/Bildgröße, Freistellen, Ebenen verschieben/skalieren/drehen
 ├── curves.rs        Gradationskurven (monotoner Spline) und Farbverläufe als Werte
 ├── editors.rs       Kurven- und Verlaufseditor für die Ebenen-Einstellungen
@@ -56,12 +57,14 @@ src/
 ├── blend.rs         Blendmodi, Übereinanderlegen
 ├── params.rs        Deklarative Einstellungen → Oberfläche, Speichern, Cache-Schlüssel
 ├── effects/         Effekte (Trait `Effect`) und Leinwand-Transformationen
-├── generators.rs    Generatoren (Trait `Generator`): Farbfläche, Verlauf, Rauschen
+├── generators.rs    Generatoren (Trait `Generator`): Farbfläche, Verlauf, Rauschen, Muster,
+│                    Zellen
 ├── raster.rs        Pixelpuffer in 8/16/32 Bit, Umrechnung, Dithering, Anzeige
 ├── history.rs       Undo/Redo mit Speicherbudget, Kachel-Diffs
 ├── project.rs       Projektdatei .pixelwerk
 ├── export.rs        Bilder laden, Ergebnis exportieren (alle Formate, Bit-Tiefe, Qualität)
-├── formats.rs       Sonderformate: PSD lesen (Ebenen) und schreiben, SVG, ICNS, PCX, JPEG XL
+├── formats.rs       Sonderformate: PSD lesen (Ebenen), SVG, ICNS, PCX, JPEG XL
+├── psd_write.rs     PSD mit Ebenen, Gruppen und Masken schreiben
 ├── rng.rs           Reproduzierbarer Zufall (Rauschen, Körnung)
 └── tools/           Werkzeuge (Trait `Tool`): Verschieben, Freistellen, Pinsel, Radierer,
                      Füllen (mit Toleranz), Pipette, Rechteck, Ellipse, Lasso, Zauberstab,
@@ -164,7 +167,7 @@ weiß = die Ebene wirkt, schwarz = man sieht, was darunter liegt, grau dazwische
 
 ## Vektorebenen und Passes
 
-**Vektorebenen** enthalten Bezier-Pfade, gefüllt mit einer Farbe (wie Formebenen in Photoshop).
+**Vektorebenen** enthalten Bezier-Pfade mit Füllung und Kontur (wie Formebenen in Photoshop).
 „+ Vector layer“ legt eine leere an; der **Zeichenstift (P)** legt auch selbst eine an, wenn
 keine gewählt ist.
 
@@ -176,6 +179,12 @@ keine gewählt ist.
   Alt+Ziehen zieht neue Griffe heraus, Entf löscht den gewählten Punkt.
 - **Make selection** (Strg+Enter, auch Select ▸ From vector paths): Auswahl aus den Pfaden,
   Shift fügt hinzu, Alt zieht ab. Innere Pfade sind Löcher.
+- **Fill** (an/aus, Farbe) und **Stroke** (Breite in Pixeln, Farbe) in den Ebenen-Einstellungen.
+  Die Kontur liegt mittig auf dem Pfad, hat runde Ecken und Enden und bleibt live änderbar.
+  Offene Pfade bekommen nur eine Kontur – so entstehen Linien (Fill aus).
+- **Select ▸ To vector layer:** Der Umriss der Auswahl wird zu Pfaden in einer neuen Vektorebene
+  (gerade Strecken, Ecken liegen auf den Pixelkanten, Löcher bleiben Löcher). Danach mit der
+  Pfadauswahl bearbeiten, mit einer Kontur nachziehen oder wieder eine Auswahl daraus machen.
 - „Convert to pixel layer“ rastert die Pfade; Pfade drehen und spiegeln sich mit dem Bild.
 
 **Passes** liegen in einem eigenen Bereich unter den Ebenen: Bild-, Vektor- und Generatorebenen,
@@ -229,6 +238,10 @@ wird. Sonst fügt Strg+V eine neue Pixelebene ein.
   Verschieben-Werkzeug (V) direkt auf der Leinwand (Shift: 45°-Schritte) oder stellt sie in
   Prozent der Leinwand ein. **Repeat:** None (Endfarbe bleibt), Repeat (beginnt neu), Mirror
   (läuft hin und zurück).
+- **Pattern** (Generator): Schachbrett, Streifen, Punkte oder Gitter in zwei Farben (Schwarz/
+  Weiß), mit Größe, Breite und Winkel; kantenglatt.
+- **Cells** (Generator): Zellmuster – Abstand zum Zellpunkt, Kanten zwischen den Zellen oder ein
+  Grau pro Zelle; Größe, Unregelmäßigkeit, Kantenbreite und Variation.
 - **Verlaufseditor** im Generator „Gradient“ und im Effekt **Ramp** (Helligkeit →
   Verlaufsfarbe): Klick in den Balken setzt einen Stopp, Stopps ziehen, nach unten wegziehen
   löscht; Farbe, Position und Umkehren darunter. Beide starten mit Schwarz → Weiß.
@@ -304,9 +317,17 @@ PAM), DDS, QOI, Farbfeld, OpenEXR, Radiance HDR, **Photoshop (PSD)**, **SVG/SVGZ
   Leinwand) und rendert scharf in dieser Größe.
 
 **Exportieren:** PNG (8/16 Bit), TIFF (8/16/32 Bit), OpenEXR (32 Bit), JPEG und AVIF (mit
-Qualität), WebP (verlustfrei), Photoshop (8/16 Bit, eine Ebene mit Transparenz), GIF, BMP, TGA,
-ICO (bis 256 px, größere Bilder werden verkleinert), ICNS (16–1024 px), PCX, PNM (8/16 Bit),
-QOI, Farbfeld und Radiance HDR.
+Qualität), WebP (verlustfrei), **Photoshop mit Ebenen** (8/16 Bit), GIF, BMP, TGA, ICO (bis
+256 px, größere Bilder werden verkleinert), ICNS (16–1024 px), PCX, PNM (8/16 Bit), QOI,
+Farbfeld und Radiance HDR.
+
+- **PSD-Export:** Gruppen und Container werden Ebenengruppen; Bild-, Vektor- und Generatorebenen
+  werden Pixelebenen mit Name (auch mit Umlauten), Sichtbarkeit, Deckkraft, Blendmodus und
+  Ebenenmaske. Effekte kennt Photoshop nicht: Ein Effekt wird eine Pixelebene „… (applied)“ mit
+  seinem Ergebnis, die Ebenen darunter in derselben Liste bleiben erhalten, sind aber
+  ausgeblendet – die Datei sieht also aus wie in Pixelwerk. Passes landen in einer
+  ausgeblendeten Gruppe „Passes“. 8 Bit wird RLE-komprimiert, Ebenen auf ihren Inhalt
+  zugeschnitten.
 
 Noch nicht: HEIC und das Öffnen von AVIF (brauchen native Bibliotheken wie in Bildwerk) sowie
 Kamera-RAW.
@@ -319,8 +340,16 @@ Ebenenstapel, der sich die Pixel mit dem aktuellen Stand teilt und daher fast ni
 
 ## Projekte
 
-Vor dem Schließen, beim Öffnen einer anderen Datei und bei „Neu“ fragt Pixelwerk nach, wenn es
-ungespeicherte Änderungen gibt: Save, Don't save oder Cancel.
+**Tabs:** Jedes geöffnete oder neue Bild bekommt einen eigenen Tab über der Leinwand (das leere
+Startbild wird ersetzt, solange es unberührt ist). Klick wechselt, × oder Mittelklick schließt,
+Strg+Tab / Strg+Shift+Tab blättert, Strg+W schließt. Jeder Tab merkt sich Zoom und Ausschnitt.
+• hinter dem Namen heißt: ungespeicherte Änderungen.
+
+Beim Schließen eines Tabs und des Fensters fragt Pixelwerk nach, wenn es ungespeicherte
+Änderungen gibt: Save, Don't save oder Cancel – beim Beenden für jedes geänderte Dokument
+nacheinander.
+
+**File ▸ Open recent** listet die zuletzt geöffneten und gespeicherten Dateien (bis 12).
 
 Strg+S speichert ein `.pixelwerk`-Projekt: ein ZIP mit `project.json` (Leinwand, alle Ebenen,
 Einstellungen) und den Bildebenen unter `images/` – 8/16 Bit als PNG, 32 Bit als OpenEXR,
@@ -328,7 +357,7 @@ jedes Bild nur einmal. Das Projekt ist damit vollständig, auch wenn die Origina
 Effekte, die eine Pixelwerk-Version nicht kennt, werden beim Laden übersprungen (mit Hinweis);
 neue Einstellungen bekommen ihren Standardwert.
 
-Strg+E exportiert das fertige Bild (PNG, TIFF, OpenEXR, JPEG, WebP, BMP).
+Strg+E exportiert das fertige Bild (alle Exportformate, PSD mit Ebenen).
 
 ## Bedienung
 
@@ -337,6 +366,7 @@ Die Standardbelegung – alles änderbar unter Settings ▸ Keyboard shortcuts:
 | Aktion                        | Taste |
 |-------------------------------|-------|
 | Neu / Öffnen                  | Strg+N / Strg+O (macOS: ⌘) |
+| Tab schließen / wechseln      | Strg+W / Strg+Tab, Strg+Shift+Tab |
 | Bild als Ebene einfügen       | Strg+I oder Drag & Drop |
 | Neue Pixelebene (leer)        | Strg+Shift+N |
 | Projekt speichern / unter     | Strg+S / Strg+Shift+S |
@@ -384,4 +414,4 @@ Die Standardbelegung – alles änderbar unter Settings ▸ Keyboard shortcuts:
 
 ## Nächste Schritte
 
-- **Später:** Pfade nachziehen; Auswahl → Pfad
+- **Formate:** HEIC lesen und schreiben, AVIF lesen (brauchen native Bibliotheken), Kamera-RAW.

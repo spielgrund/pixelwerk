@@ -140,6 +140,7 @@ impl EditorApp {
                 );
                 self.set_document(Document::new(state, name));
                 self.status = format!("SVG opened at {} × {}", d.width, d.height);
+                self.remember(&d.path);
             }
         }
     }

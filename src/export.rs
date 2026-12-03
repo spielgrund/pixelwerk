@@ -22,7 +22,7 @@ pub const SAVE_FORMATS: &[(&str, &[&str])] = &[
     ("JPEG (8-bit)", &["jpg", "jpeg"]),
     ("WebP (8-bit, lossless)", &["webp"]),
     ("AVIF (8-bit)", &["avif"]),
-    ("Photoshop (8/16-bit)", &["psd"]),
+    ("Photoshop with layers (8/16-bit)", &["psd"]),
     ("GIF (8-bit)", &["gif"]),
     ("BMP (8-bit)", &["bmp"]),
     ("TGA (8-bit)", &["tga"]),

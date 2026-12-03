@@ -17,6 +17,7 @@ mod layers;
 mod mask;
 mod params;
 mod project;
+mod psd_write;
 mod raster;
 mod render;
 mod rng;

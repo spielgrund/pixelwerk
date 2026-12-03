@@ -182,10 +182,15 @@ pub fn load_psd(path: &Path) -> anyhow::Result<PsdFile> {
         });
     };
     let (w, h) = (psd.width(), psd.height());
-    let composite = match std::panic::catch_unwind(|| psd.rgba()) {
-        Ok(rgba) => rgba_raster(w, h, rgba)?,
-        Err(_) => psd_composite(&bytes)?,
+    // Das gespeicherte Gesamtbild; nur wenn es fehlt, aus den Ebenen zusammensetzen
+    let composite = match psd_composite(&bytes) {
+        Ok(c) => c,
+        Err(_) => match std::panic::catch_unwind(|| psd.rgba()) {
+            Ok(rgba) => rgba_raster(w, h, rgba)?,
+            Err(_) => bail!("Could not read the image of {}", path.display()),
+        },
     };
+    // Die Bibliothek liest das Sichtbarkeits-Bit verkehrt herum: gesetzt heißt ausgeblendet
 
     // Gruppe → ihre übergeordnete Gruppe
     let parent_of = |id: u32| psd.groups().get(&id).and_then(|g| g.parent_id());
@@ -209,7 +214,7 @@ pub fn load_psd(path: &Path) -> anyhow::Result<PsdFile> {
             children,
         );
         if let Some(g) = psd.groups().get(&id) {
-            c.visible = g.visible();
+            c.visible = !g.visible();
             c.opacity = g.opacity() as f32 / 255.0;
         }
         match open.last_mut() {
@@ -233,7 +238,7 @@ pub fn load_psd(path: &Path) -> anyhow::Result<PsdFile> {
             continue; // unlesbare Ebene überspringen
         };
         let mut l = Layer::image(layer.name(), rgba_raster(w, h, rgba)?);
-        l.visible = layer.visible();
+        l.visible = !layer.visible();
         l.opacity = layer.opacity() as f32 / 255.0;
         l.blend = psd_blend(&format!("{:?}", layer.blend_mode()));
         match open.last_mut() {

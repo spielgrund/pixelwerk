@@ -194,6 +194,17 @@ impl Canvas {
         self.fit_pending = true;
     }
 
+    /// Zoom und Verschiebung (zum Merken pro Dokument).
+    pub fn view(&self) -> (f32, Vec2) {
+        (self.zoom, self.pan)
+    }
+
+    pub fn set_view(&mut self, (zoom, pan): (f32, Vec2)) {
+        self.zoom = zoom;
+        self.pan = pan;
+        self.fit_pending = false;
+    }
+
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     }

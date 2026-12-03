@@ -47,6 +47,9 @@ pub(super) enum Command {
     FillBackground,
     SwapColors,
     DefaultColors,
+    CloseTab,
+    NextTab,
+    PreviousTab,
 }
 
 pub(super) struct Entry {
@@ -116,6 +119,15 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
         entry("File", "Open…", C::Open).short("Ctrl+O"),
         entry("File", "Save", C::Save).short("Ctrl+S"),
         entry("File", "Save as…", C::SaveAs).short("Ctrl+Shift+S"),
+        entry("File", "Close tab", C::CloseTab)
+            .short("Ctrl+W")
+            .keys("document close"),
+        entry("File", "Next tab", C::NextTab)
+            .short("Ctrl+Tab")
+            .keys("document switch"),
+        entry("File", "Previous tab", C::PreviousTab)
+            .short("Ctrl+Shift+Tab")
+            .keys("document switch"),
         entry("File", "Export…", C::Export)
             .keys("png jpeg exr")
             .short("Ctrl+E"),
@@ -215,6 +227,12 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
             C::Layer(LayerAction::VectorToSelection),
         )
         .short("Ctrl+Enter"),
+        entry(
+            "Select",
+            "Selection to vector layer",
+            C::Layer(LayerAction::SelectionToVector),
+        )
+        .keys("path outline trace work path"),
         entry(
             "Select",
             "Selection from layer transparency",
@@ -485,6 +503,9 @@ impl EditorApp {
             C::MaskOverlay => self.show_mask_overlay = !self.show_mask_overlay,
             C::Performance => self.performance_dialog = Some(self.performance),
             C::QuickSearch => self.open_quick_search(),
+            C::CloseTab => self.close_tab(),
+            C::NextTab => self.cycle_tab(1),
+            C::PreviousTab => self.cycle_tab(-1),
             C::Shortcuts => self.open_shortcut_editor(),
             C::ZoomIn => self.canvas.step_zoom(true),
             C::ZoomOut => self.canvas.step_zoom(false),

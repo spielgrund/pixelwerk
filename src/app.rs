@@ -5,6 +5,7 @@ mod frame;
 mod search;
 mod shortcuts;
 mod svg;
+mod tabs;
 mod unsaved;
 
 use std::collections::{HashMap, HashSet};
@@ -48,6 +49,8 @@ enum LayerAction {
     AddVectorLayer,
     /// Auswahl aus den Pfaden der gewählten Vektorebene.
     VectorToSelection,
+    /// Neue Vektorebene mit dem Umriss der Auswahl als Pfad.
+    SelectionToVector,
     /// Auswahl aus der Deckkraft (Transparenz) der gewählten Ebene.
     AlphaToSelection,
     /// Gewählte Bild- oder Vektorebene in die Passes.
@@ -148,6 +151,9 @@ struct Settings {
     ui_brightness: f32,
     view: ViewTransform,
     performance: Performance,
+    /// Zuletzt geöffnete oder gespeicherte Dateien, neueste zuerst.
+    #[serde(default)]
+    recent: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -156,9 +162,13 @@ impl Default for Settings {
             ui_brightness: DEFAULT_UI_BRIGHTNESS,
             view: ViewTransform::default(),
             performance: Performance::default(),
+            recent: Vec::new(),
         }
     }
 }
+
+/// So viele Einträge hat „Open recent“.
+const MAX_RECENT: usize = 12;
 
 /// Interface brightness in percent (0 = black, 100 = white). Default: dark grey.
 const DEFAULT_UI_BRIGHTNESS: f32 = 20.0;
@@ -224,9 +234,20 @@ struct Composite {
 }
 
 pub struct EditorApp {
+    /// Das aktive Dokument (die anderen Tabs liegen in `tabs`).
     doc: Option<Document>,
-    /// Zählt geöffnete Dokumente, damit Revisionen verschiedener Dokumente nicht verwechselt werden.
+    /// Kennung des aktiven Dokuments, damit Revisionen verschiedener Dokumente nicht
+    /// verwechselt werden.
     serial: u64,
+    /// Zuletzt vergebene Kennung.
+    next_serial: u64,
+    /// Die nicht aktiven Dokumente in Anzeigereihenfolge.
+    tabs: Vec<tabs::Tab>,
+    /// Stelle des aktiven Dokuments in der Tableiste.
+    active_tab: usize,
+    /// Kennung des leeren Startbilds: Solange es unberührt ist, ersetzt es das nächste
+    /// geöffnete Dokument, statt einen Tab zu belegen.
+    startup_blank: Option<u64>,
     canvas: Canvas,
 
     worker: RenderWorker,
@@ -301,6 +322,8 @@ pub struct EditorApp {
     status: String,
     cursor: Option<Point>,
     window_title: String,
+    /// Zuletzt geöffnete oder gespeicherte Dateien, neueste zuerst.
+    recent: Vec<PathBuf>,
 }
 
 impl EditorApp {
@@ -314,6 +337,10 @@ impl EditorApp {
         let mut app = Self {
             doc: None,
             serial: 0,
+            next_serial: 0,
+            tabs: Vec::new(),
+            active_tab: 0,
+            startup_blank: None,
             canvas: Canvas::default(),
             worker: RenderWorker::spawn(cc.egui_ctx.clone(), performance),
             jobs: HashMap::new(),
@@ -371,27 +398,20 @@ impl EditorApp {
             status: "Ready".to_owned(),
             cursor: None,
             window_title: String::new(),
+            recent: settings.recent,
         };
         app.load_shortcuts();
         match initial_file {
             Some(path) => app.open_path(&path),
-            None => app.set_document(blank_document(800, 600, BitDepth::U8, 0)),
+            None => {
+                app.set_document(blank_document(800, 600, BitDepth::U8, 0));
+                app.startup_blank = Some(app.serial);
+            }
         }
         app
     }
 
     // --- Dokument -----------------------------------------------------------
-
-    fn set_document(&mut self, doc: Document) {
-        self.transform = None;
-        self.crop = CropSession::default();
-        self.doc = Some(doc);
-        self.serial += 1;
-        self.composite = None;
-        self.submitted = None;
-        self.painting = false;
-        self.canvas.request_fit();
-    }
 
     fn open_path(&mut self, path: &Path) {
         if crate::formats::is_svg(path) {
@@ -401,6 +421,7 @@ impl EditorApp {
         match Document::open(path) {
             Ok((doc, warnings)) => {
                 self.status = format!("Opened: {} ({})", path.display(), doc.depth().label());
+                self.remember(path);
                 if !warnings.is_empty() {
                     self.status = format!("{} – {}", self.status, warnings.join("; "));
                 }
@@ -438,9 +459,53 @@ impl EditorApp {
             path.set_extension(project::EXTENSION);
         }
         self.status = match doc.save_project(&path) {
-            Ok(()) => format!("Project saved: {}", path.display()),
+            Ok(()) => {
+                self.remember(&path);
+                format!("Project saved: {}", path.display())
+            }
             Err(err) => format!("Error: {err:#}"),
         };
+    }
+
+    /// Ganz oben in „Open recent“ eintragen.
+    fn remember(&mut self, path: &Path) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = dunce_path(path);
+        self.recent.retain(|p| *p != path);
+        self.recent.insert(0, path);
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Menü „Open recent“: Klick öffnet (mit Nachfrage bei ungespeicherten Änderungen).
+    fn recent_menu(&mut self, ui: &mut egui::Ui) {
+        let mut open = None;
+        for path in &self.recent {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            if ui
+                .button(name)
+                .on_hover_text(path.display().to_string())
+                .clicked()
+            {
+                open = Some(path.clone());
+                ui.close_menu();
+            }
+        }
+        ui.separator();
+        if ui.button("Clear list").clicked() {
+            self.recent.clear();
+            ui.close_menu();
+        }
+        if let Some(path) = open {
+            if path.exists() {
+                self.request_open(path);
+            } else {
+                self.status = format!("File not found: {}", path.display());
+                self.recent.retain(|p| *p != path);
+            }
+        }
     }
 
     /// Das fertige Bild: das zuletzt gerenderte, wenn es aktuell ist, sonst jetzt rendern.
@@ -494,6 +559,15 @@ impl EditorApp {
     }
 
     fn write_export(&mut self, path: &Path, options: ExportOptions) {
+        if crate::formats::is_psd(path) {
+            let Some(doc) = &self.doc else { return };
+            self.status = match crate::psd_write::save(doc.state(), path, options) {
+                Ok(None) => format!("Exported with layers: {}", path.display()),
+                Ok(Some(note)) => format!("Exported with layers: {} – {note}", path.display()),
+                Err(err) => format!("Error: {err:#}"),
+            };
+            return;
+        }
         let Some(image) = self.current_composite() else {
             return;
         };
@@ -641,6 +715,35 @@ impl EditorApp {
             }
             LayerAction::VectorToSelection => {
                 self.vector_to_selection();
+                return;
+            }
+            LayerAction::SelectionToVector => {
+                let Some(sel) = doc.selection().cloned() else {
+                    self.status =
+                        "Select something first – its outline becomes the path".to_owned();
+                    return;
+                };
+                let (w, h) = doc.size();
+                let coverage: Vec<f32> = selection::raw(&sel)
+                    .chunks_exact(4)
+                    .map(|p| p[0] as f32 / 255.0)
+                    .collect();
+                let paths = crate::vector::trace(&coverage, w, h);
+                let id = add_vector_layer(doc, self.tool_state.color);
+                let points: usize = paths.iter().map(|p| p.anchors.len()).sum();
+                doc.apply(|s| {
+                    if let Some(l) = s.layer_mut(id) {
+                        l.name = "Path from selection".to_owned();
+                        if let LayerKind::Vector(shape) = &mut l.kind {
+                            shape.paths = paths;
+                        }
+                    }
+                });
+                doc.select(id);
+                self.mask_target = false;
+                self.status = format!(
+                    "Vector layer from the selection ({points} points) – edit with Path select (A)"
+                );
                 return;
             }
             LayerAction::AlphaToSelection => {
@@ -1682,6 +1785,9 @@ impl EditorApp {
                         ui.close_menu();
                         self.open_dialog();
                     }
+                    ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
+                        ui.menu_button("Open recent", |ui| self.recent_menu(ui));
+                    });
                     if ui
                         .add_enabled(
                             has_doc,
@@ -1727,6 +1833,17 @@ impl EditorApp {
                         self.export();
                     }
                     ui.separator();
+                    if ui
+                        .add_enabled(
+                            has_doc,
+                            egui::Button::new("Close tab")
+                                .shortcut_text(keys.text("file.close_tab")),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.close_tab();
+                    }
                     if ui.button("Quit").clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -1911,6 +2028,18 @@ impl EditorApp {
                     {
                         ui.close_menu();
                         self.vector_to_selection();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_selection,
+                            egui::Button::new("To vector layer")
+                                .shortcut_text(keys.text("select.selection_to_vector_layer")),
+                        )
+                        .on_hover_text("New vector layer with the outline of the selection as path")
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        action = Some(LayerAction::SelectionToVector);
                     }
                     if ui
                         .add_enabled(
@@ -3263,10 +3392,26 @@ fn properties_ui(
                 shape.paths.len()
             ));
             ui.horizontal(|ui| {
-                ui.label("Fill");
+                changed |= ui.checkbox(&mut shape.fill, "Fill").changed();
                 let before = shape.color;
                 params::color_button(ui, &mut shape.color);
                 changed |= before != shape.color;
+            });
+            ui.horizontal(|ui| {
+                ui.label("Stroke");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut shape.stroke)
+                            .range(0.0..=500.0)
+                            .speed(0.25)
+                            .max_decimals(1)
+                            .suffix(" px"),
+                    )
+                    .on_hover_text("Width of the outline (0: none) – open paths become lines")
+                    .changed();
+                let before = shape.stroke_color;
+                params::color_button(ui, &mut shape.stroke_color);
+                changed |= before != shape.stroke_color;
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -3685,6 +3830,14 @@ fn edit_vector(doc: &mut Document, id: LayerId, f: impl FnOnce(&mut VectorShape)
     }
 }
 
+/// Windows: `canonicalize` liefert `\\?\C:\…` – für die Anzeige ohne das Präfix.
+fn dunce_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// Interface colors for a brightness in percent (0 = black, 100 = white).
 fn ui_visuals(brightness: f32) -> egui::Visuals {
     use egui::Color32;
@@ -3749,6 +3902,7 @@ impl eframe::App for EditorApp {
             ui_brightness: self.ui_brightness,
             view: self.view,
             performance: self.performance,
+            recent: self.recent.clone(),
         };
         eframe::set_value(storage, eframe::APP_KEY, &settings);
     }
@@ -3768,6 +3922,7 @@ impl eframe::App for EditorApp {
 
         self.settle_frames();
         self.menu_bar(ctx);
+        self.tab_bar(ctx);
         self.tool_panel(ctx);
         self.layer_panel(ctx);
         self.status_bar(ctx);
