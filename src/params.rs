@@ -23,6 +23,8 @@ pub enum Value {
     Curves(Curves),
     /// Farbverlauf mit Stopps.
     Gradient(Gradient),
+    /// Pfad einer Datei (z. B. eine LUT); leer = keine.
+    Path(String),
 }
 
 impl Value {
@@ -62,6 +64,13 @@ impl Value {
                 h.write_u8(3);
                 c.iter().for_each(|v| h.write_u32(v.to_bits()));
             }
+            Value::Path(p) => {
+                h.write_u8(6);
+                h.write(p.as_bytes());
+                // Geänderte Datei → neu rendern
+                let modified = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                std::hash::Hash::hash(&modified, h);
+            }
         }
     }
 
@@ -85,6 +94,11 @@ pub enum Kind {
     Curves,
     /// Verlaufseditor.
     Gradient,
+    /// Datei wählen: Name im Dialog und Endungen.
+    File {
+        filter: &'static str,
+        extensions: &'static [&'static str],
+    },
 }
 
 pub struct Param {
@@ -93,6 +107,8 @@ pub struct Param {
     pub kind: Kind,
     pub default: Value,
     pub tip: Option<&'static str>,
+    /// Nur sichtbar, wenn die Auswahl `.0` einen der Werte `.1` hat.
+    pub shown: Option<(&'static str, &'static [usize])>,
 }
 
 impl Param {
@@ -115,6 +131,7 @@ impl Param {
             },
             default: Value::Num(default),
             tip: None,
+            shown: None,
         }
     }
 
@@ -130,6 +147,7 @@ impl Param {
             kind: Kind::Choice(options),
             default: Value::Choice(default),
             tip: None,
+            shown: None,
         }
     }
 
@@ -140,6 +158,7 @@ impl Param {
             kind: Kind::Toggle,
             default: Value::Bool(default),
             tip: None,
+            shown: None,
         }
     }
 
@@ -150,6 +169,7 @@ impl Param {
             kind: Kind::Color,
             default: Value::Color(default),
             tip: None,
+            shown: None,
         }
     }
 
@@ -160,6 +180,7 @@ impl Param {
             kind: Kind::Curves,
             default: Value::Curves(Curves::default()),
             tip: None,
+            shown: None,
         }
     }
 
@@ -170,6 +191,23 @@ impl Param {
             kind: Kind::Gradient,
             default: Value::Gradient(default),
             tip: None,
+            shown: None,
+        }
+    }
+
+    pub fn file(
+        key: &'static str,
+        label: &'static str,
+        filter: &'static str,
+        extensions: &'static [&'static str],
+    ) -> Self {
+        Self {
+            key,
+            label,
+            kind: Kind::File { filter, extensions },
+            default: Value::Path(String::new()),
+            tip: None,
+            shown: None,
         }
     }
 
@@ -199,6 +237,18 @@ impl Param {
         self.tip = Some(t);
         self
     }
+
+    /// Nur zeigen, solange die Auswahl `key` einen der Werte `options` hat.
+    pub fn shown_when(mut self, key: &'static str, options: &'static [usize]) -> Self {
+        self.shown = Some((key, options));
+        self
+    }
+
+    /// Derselbe Regler unter einem anderen Schlüssel.
+    pub fn rekey(mut self, key: &'static str) -> Self {
+        self.key = key;
+        self
+    }
 }
 
 /// Die eingestellten Werte einer Ebene, nach Schlüssel.
@@ -226,6 +276,10 @@ impl Values {
             }
         }
         out
+    }
+
+    pub fn value(&self, key: &str) -> &Value {
+        self.get(key)
     }
 
     fn get(&self, key: &str) -> &Value {
@@ -276,6 +330,13 @@ impl Values {
         }
     }
 
+    pub fn path(&self, key: &str) -> &str {
+        match self.get(key) {
+            Value::Path(p) => p,
+            other => panic!("{key} is not a file: {other:?}"),
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))] // für Code, der Werte setzt (Tests, Presets)
     pub fn set(&mut self, key: &str, value: Value) {
         self.0.insert(key.to_owned(), value);
@@ -302,6 +363,11 @@ pub fn params_ui(
         .spacing([8.0, 6.0])
         .show(ui, |ui| {
             for p in params {
+                if let Some((key, options)) = p.shown {
+                    if !options.contains(&values.choice(key)) {
+                        continue;
+                    }
+                }
                 let label = ui.label(p.label);
                 if let Some(tip) = p.tip {
                     label.on_hover_text(tip);
@@ -349,6 +415,9 @@ pub fn params_ui(
                     (Kind::Gradient, Value::Gradient(g)) => {
                         crate::editors::gradient_editor(ui, (p.key, ui.id()), g)
                     }
+                    (Kind::File { filter, extensions }, Value::Path(path)) => {
+                        file_picker(ui, path, filter, extensions)
+                    }
                     _ => ui.label("(invalid)"),
                 };
                 changed |= response.changed();
@@ -356,6 +425,49 @@ pub fn params_ui(
             }
         });
     changed
+}
+
+/// Datei wählen (Knopf mit dem Dateinamen) und wieder entfernen (×).
+fn file_picker(
+    ui: &mut egui::Ui,
+    path: &mut String,
+    filter: &str,
+    extensions: &[&str],
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let name = std::path::Path::new(path.as_str())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let missing = !path.is_empty() && !std::path::Path::new(path.as_str()).exists();
+        let text = match &name {
+            Some(n) if missing => {
+                egui::RichText::new(format!("{n} (missing)")).color(ui.visuals().warn_fg_color)
+            }
+            Some(n) => egui::RichText::new(n.as_str()),
+            None => egui::RichText::new("Choose…"),
+        };
+        let tip = if path.is_empty() {
+            "No file chosen".to_owned()
+        } else {
+            path.clone()
+        };
+        let mut r = ui.button(text).on_hover_text(tip);
+        if r.clicked() {
+            if let Some(file) = rfd::FileDialog::new()
+                .add_filter(filter, extensions)
+                .pick_file()
+            {
+                *path = file.display().to_string();
+                r.mark_changed();
+            }
+        }
+        if !path.is_empty() && ui.small_button("×").on_hover_text("Remove").clicked() {
+            path.clear();
+            r.mark_changed();
+        }
+        r
+    })
+    .inner
 }
 
 /// Farbwähler für eine sRGB-Farbe (0..1).

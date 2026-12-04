@@ -455,6 +455,20 @@ fn map_perceptual<S: Sample>(
     out
 }
 
+/// Siehe [`Raster::map_raw`].
+fn map_raw<S: Sample>(src: &[S], f: &(impl Fn([f32; 4]) -> [f32; 4] + Sync)) -> Vec<S> {
+    let mut out = src.to_vec();
+    out.par_chunks_mut(4 * 1024).for_each(|chunk| {
+        for p in chunk.chunks_exact_mut(4) {
+            let r = f([p[0].to_f32(), p[1].to_f32(), p[2].to_f32(), p[3].to_f32()]);
+            for c in 0..4 {
+                p[c] = S::from_f32(r[c]);
+            }
+        }
+    });
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn region_eq<S: Sample>(ra: &[S], rb: &[S], width: u32, x: u32, y: u32, w: u32, h: u32) -> bool {
     let stride = width as usize * 4;
@@ -676,6 +690,13 @@ impl Raster {
     pub fn map_perceptual_xy(&self, f: impl Fn(u32, u32, [f32; 4]) -> [f32; 4] + Sync) -> Raster {
         let (w, h) = self.dimensions();
         map_raster!(self, img => rebuild(w, h, map_perceptual(img.as_raw(), w, &f)))
+    }
+
+    /// Jedes Pixel durch `f` schicken – mit den **gespeicherten** Werten: bei 8/16 Bit
+    /// sRGB-kodiert (0..1), bei 32 Bit lineares Licht (für Farbraum-Umrechnungen).
+    pub fn map_raw(&self, f: impl Fn([f32; 4]) -> [f32; 4] + Sync) -> Raster {
+        let (w, h) = self.dimensions();
+        map_raster!(self, img => rebuild(w, h, map_raw(img.as_raw(), &f)))
     }
 
     /// Neues Bild aus einer Funktion, die für jedes Pixel eine sRGB-Farbe (0..1) liefert.

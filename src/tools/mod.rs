@@ -14,7 +14,7 @@
 //!   App mit der Auswahl des Dokuments verrechnet.
 //! - **Vektor** (Zeichenstift, Pfadauswahl, `edits_vector`): bearbeiten die Pfade der
 //!   gewählten Vektorebene.
-//! - **Rahmen** (Verschieben/Transformieren, Freistellen, `special`): die App zeigt einen
+//! - **Rahmen** (Verschieben/Transformieren, Freistellen, Text, `special`): die App zeigt einen
 //!   Rahmen mit Griffen und rechnet selbst (siehe `geometry`).
 
 mod brush;
@@ -143,6 +143,8 @@ pub enum Special {
     Transform,
     /// Bild freistellen.
     Crop,
+    /// Textebenen anlegen und verschieben.
+    Text,
 }
 
 /// Tasten, die Vektorwerkzeuge bekommen.
@@ -292,6 +294,30 @@ impl Tool for CropTool {
     }
 }
 
+/// Text (T).
+pub struct TextTool;
+
+impl Tool for TextTool {
+    fn name(&self) -> &'static str {
+        "Text"
+    }
+    fn key(&self) -> char {
+        'T'
+    }
+    fn modifies_image(&self) -> bool {
+        false
+    }
+    fn options(&self) -> &'static [Opt] {
+        &[Opt::Color]
+    }
+    fn hint(&self) -> &'static str {
+        "Click on the canvas: new text layer in the foreground color – type in the Properties panel. Drag a text to move it. Scale and rotate it with Move / Transform (V)."
+    }
+    fn special(&self) -> Option<Special> {
+        Some(Special::Text)
+    }
+}
+
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(MoveTool),
@@ -306,6 +332,7 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
         Box::new(Wand::default()),
         Box::new(Pen::default()),
         Box::new(PathSelect::default()),
+        Box::new(TextTool),
     ]
 }
 

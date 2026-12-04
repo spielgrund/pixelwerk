@@ -50,6 +50,9 @@ pub(super) enum Command {
     CloseTab,
     NextTab,
     PreviousTab,
+    /// Lokales KI-Werkzeug dieser Art starten.
+    Ai(crate::ai::Kind),
+    AiTools,
 }
 
 pub(super) struct Entry {
@@ -179,6 +182,13 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
         entry("View", "Red mask overlay", C::MaskOverlay).short("\\"),
         entry("Settings", "Performance…", C::Performance).keys("threads cores priority"),
         entry("Settings", "Keyboard shortcuts…", C::Shortcuts).keys("keys hotkeys keymap"),
+        entry("AI", "Remove background…", C::Ai(crate::ai::Kind::Cutout))
+            .keys("cut out freistellen matte rembg subject"),
+        entry("AI", "Upscale…", C::Ai(crate::ai::Kind::Upscale))
+            .keys("super resolution enlarge esrgan hochskalieren"),
+        entry("AI", "Vectorize…", C::Ai(crate::ai::Kind::Vectorize))
+            .keys("trace svg vector vtracer vektorisieren"),
+        entry("AI", "AI tools…", C::AiTools).keys("settings models local"),
         entry(
             "Layer",
             "New pixel layer",
@@ -192,6 +202,12 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
             C::Layer(LayerAction::AddVectorLayer),
         )
         .keys("add path shape"),
+        entry(
+            "Layer",
+            "New text layer",
+            C::Layer(LayerAction::AddTextLayer),
+        )
+        .keys("add type font write letters"),
         entry(
             "Layer",
             "Add image as layer…",
@@ -314,7 +330,12 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
         ));
     }
     for &e in effects::EFFECTS {
-        v.push(entry("Effect", e.name(), C::Layer(LayerAction::AddEffect(e))).keys("filter"));
+        // Ids aus der festen Effekt-Id: Namen wie „Displace“ und „Displace (pass)“ ergäben dieselbe
+        v.push(
+            entry("Effect", e.name(), C::Layer(LayerAction::AddEffect(e)))
+                .keys("filter")
+                .id(format!("effect.{}", e.id())),
+        );
         v.push(
             entry(
                 "Adjustment",
@@ -322,7 +343,7 @@ pub(super) fn entries(tools: &[(String, char)]) -> Vec<Entry> {
                 C::Layer(LayerAction::AddAdjustment(e)),
             )
             .keys("adjustment layer")
-            .id(format!("adjustment.{}", slug(e.name()))),
+            .id(format!("adjustment.{}", e.id())),
         );
     }
     for &g in generators::GENERATORS {
@@ -507,6 +528,8 @@ impl EditorApp {
             C::NextTab => self.cycle_tab(1),
             C::PreviousTab => self.cycle_tab(-1),
             C::Shortcuts => self.open_shortcut_editor(),
+            C::Ai(kind) => self.open_ai(kind),
+            C::AiTools => self.open_ai_tools(),
             C::ZoomIn => self.canvas.step_zoom(true),
             C::ZoomOut => self.canvas.step_zoom(false),
             C::DeleteKey => {

@@ -43,22 +43,36 @@ src/
 ├── app/             frame.rs (Transformieren, Freistellen, Größen-Dialoge),
 │                    clipboard.rs (Zwischenablage), search.rs (Schnellsuche),
 │                    shortcuts.rs (Tastenkürzel, shortcuts.txt), tabs.rs (Tabs),
-│                    unsaved.rs (Nachfrage bei Änderungen), svg.rs (SVG-Größe)
+│                    unsaved.rs (Nachfrage bei Änderungen), svg.rs (SVG-Größe),
+│                    ai.rs (Menü AI: Dialoge, Ergebnisse einfügen)
+├── ai.rs            Externe KI-Werkzeuge: Befehle, Vorlagen, Ausführen, SVG → Pfade
 ├── canvas.rs        Bildanzeige als Textur, Zoom/Pan, Maus → Bildkoordinaten
 ├── document.rs      Geöffnetes Projekt: Ebenen, Auswahl, Undo-Logik
 ├── layers.rs        Ebenenbaum: Gruppen, Container, verschieben, löschen, duplizieren
 ├── mask.rs          Ebenenmasken: Graustufen-Map, Dichte, weiche Kante
 ├── selection.rs     Auswahl: Formen, Zauberstab, verrechnen, verändern, Ameisenlinie
 ├── vector.rs        Vektorebenen: Bezier-Pfade, teilen, füllen, Kontur, Auswahl → Pfad
+├── text.rs          Textebenen: Systemschriften, Satz über resvg, Lage als Matrix
 ├── geometry.rs      Leinwand-/Bildgröße, Freistellen, Ebenen verschieben/skalieren/drehen
 ├── curves.rs        Gradationskurven (monotoner Spline) und Farbverläufe als Werte
 ├── editors.rs       Kurven- und Verlaufseditor für die Ebenen-Einstellungen
 ├── render.rs        Renderer mit Cache + Hintergrund-Thread, Leistungseinstellungen
 ├── blend.rs         Blendmodi, Übereinanderlegen
 ├── params.rs        Deklarative Einstellungen → Oberfläche, Speichern, Cache-Schlüssel
-├── effects/         Effekte (Trait `Effect`) und Leinwand-Transformationen
-├── generators.rs    Generatoren (Trait `Generator`): Farbfläche, Verlauf, Rauschen, Muster,
-│                    Zellen
+├── effects/         Effekte (Trait `Effect`) und Leinwand-Transformationen: color.rs,
+│                    filters.rs, grading.rs (Vibrance … LAB, OCIO), normals.rs, optics.rs,
+│                    light.rs (Glow, Light Leaks/Rays/Streaks, Drop Shadow), reduce.rs
+│                    (Dither, Reduce Colors, Palette From Image, Fill Areas), minmax.rs,
+│                    depth.rs (Z-Map), warp.rs (Displace, Kaleidoscope, Polar, Sphere
+│                    Transform, Turbulence, Twist; gemeinsamer Abtaster mit Randarten),
+│                    tile.rs (Grid, Shift, Tiling, Transform), keys.rs (Luma/Color/Find
+│                    Key mit Bildanalyse), glitch.rs (Pixelsort, Pixelstretch, Pixelbleed,
+│                    Bleed, Datamosh, Block-Glitch, Bitcrush, RGB-Distort, Slice shift,
+│                    Slitscan), pixels.rs (Pixel-Helfer)
+├── generators.rs    Generatoren (Trait `Generator`): Farbfläche, Verlauf, Muster, Zellen;
+├── generators/      bands.rs, patterns.rs (Color Pattern, Geometric), shape.rs,
+│                    noise_field.rs (Noise), sky.rs
+├── noise.rs         Perlin-, Wert-, Worley-, Voronoi- und weißes Rauschen (aus GlitchR)
 ├── raster.rs        Pixelpuffer in 8/16/32 Bit, Umrechnung, Dithering, Anzeige
 ├── history.rs       Undo/Redo mit Speicherbudget, Kachel-Diffs
 ├── project.rs       Projektdatei .pixelwerk
@@ -68,7 +82,7 @@ src/
 ├── rng.rs           Reproduzierbarer Zufall (Rauschen, Körnung)
 └── tools/           Werkzeuge (Trait `Tool`): Verschieben, Freistellen, Pinsel, Radierer,
                      Füllen (mit Toleranz), Pipette, Rechteck, Ellipse, Lasso, Zauberstab,
-                     Zeichenstift, Pfadauswahl
+                     Zeichenstift, Pfadauswahl, Text
 ```
 
 Alles außer `app.rs`, `app/`, `canvas.rs` und `editors.rs` hängt nicht von der GUI ab und ist mit Unit-Tests abgedeckt.
@@ -202,6 +216,58 @@ ausgewählten Teil; beim Malen auf die Maske deren Map). Strg+V fügt beim Malen
 in die Maske ein – bei farbigen Pixeln fragt Pixelwerk, ob Red, Green, Blue oder Luma die Maske
 wird. Sonst fügt Strg+V eine neue Pixelebene ein.
 
+## Text
+
+**Textebenen** bleiben bearbeitbar. Das **Text-Werkzeug (T)**: Klick auf die Leinwand legt eine
+neue Textebene in der Vordergrundfarbe an, das Textfeld im Eigenschaftenpanel hat sofort den
+Fokus – tippen, Enter macht eine neue Zeile. In einen Text klicken und ziehen verschiebt ihn
+(der Rahmen zeigt, wo er liegt). Auch: „+ Text layer“ im Menü der Ebenen oder die Schnellsuche.
+
+- **Einstellungen:** Schrift (alle Systemschriften, beim Start im Hintergrund geladen), Größe,
+  Farbe, fett, kursiv, links/zentriert/rechts, Zeilen- und Zeichenabstand.
+- **Verschieben / Transformieren (V)** skaliert und dreht Text verlustfrei – er bleibt Text.
+- Gesetzt wird über resvg (Schriftsatz mit rustybuzz, Kantenglättung mit tiny-skia), die Farbe
+  kommt in voller Bit-Tiefe darauf. „Convert to pixel layer“ macht Pixel daraus; Malen auf einer
+  Textebene bietet das ebenfalls an. Im Projekt steht der Schriftname – fehlt die Schrift auf
+  einem anderen Rechner, springt die serifenlose Standardschrift ein. PSD-Export: als Pixel.
+
+## KI-Werkzeuge (lokal)
+
+Menü **AI** (und Schnellsuche): **Remove background**, **Upscale**, **Vectorize**. Pixelwerk
+rechnet nicht selbst mit Modellen, sondern startet lokale Programme – ohne Cloud, mit jedem
+Modell, das ein Kommandozeilenwerkzeug hat:
+
+- **Ablauf:** Die gewählte Ebene (oder das sichtbare Bild) geht als PNG in einen Temp-Ordner, das
+  Programm läuft im Hintergrund (Fenster unten rechts mit Abbrechen), das Ergebnis kommt zurück;
+  der Temp-Ordner wird danach gelöscht. Wechselt man den Tab, wartet das Ergebnis, bis man
+  zurückkommt.
+- **Remove background:** Das Ergebnis (PNG mit Transparenz) wird die **Maske** der Ebene –
+  zerstörungsfrei, mit dem Pinsel nachbesserbar – oder eine neue Ebene.
+- **Upscale:** Das Ergebnis öffnet sich als **neues Bild** im eigenen Tab. Faktor ×2/×3/×4 füllt
+  `{scale}`; Werkzeuge mit festem Faktor ignorieren ihn.
+- **Vectorize:** Das SVG wird zu **bearbeitbaren Vektorebenen**, eine pro Farbe, in einem
+  Container (Kurven bleiben Kurven). Bei mehr als 256 Farben oder auf Wunsch als Bildebene.
+- **AI ▸ Tools…:** Name, Art und Befehl jedes Werkzeugs; Platzhalter `{input}`, `{output}`
+  (PNG, beim Vektorisieren SVG), `{scale}`, `{dir}`. Anführungszeichen halten Leerzeichen
+  zusammen, eine Shell ist nicht beteiligt. Gespeichert in `ai_tools.json` im
+  Einstellungsordner. Vorlagen:
+  - `rembg i -m u2net {input} {output}` (auch mit `-m birefnet-general`) – `pip install "rembg[cli]"`;
+    das Modell steht fest im Befehl, weil rembgs Standard (BRIA RMBG) nur nicht-kommerziell
+    genutzt werden darf; U²-Net und BiRefNet sind frei nutzbar
+  - `realesrgan-ncnn-vulkan -i {input} -o {output} -n realesrgan-x4plus -s 4` (Fotos) bzw.
+    `-n realesr-animevideov3 -s {scale}` (Zeichnungen) – läuft über Vulkan auf jeder GPU;
+    Release von xinntao/Real-ESRGAN nach `%LOCALAPPDATA%\Programs\realesrgan` entpacken
+  - `vtracer --input {input} --output {output} --hierarchical cutout` – „cutout“ liefert
+    Flächen ohne Überlappung, die sich sauber nach Farben in Ebenen teilen lassen; Windows-Release
+    von visioncortex/vtracer nach `%LOCALAPPDATA%\Programs\vtracer` entpacken (das Crate hat
+    kein Kommandozeilenprogramm mehr)
+- **Wo Programme gefunden werden:** auf dem PATH, sonst in `%LOCALAPPDATA%\Programs\<name>` (auch
+  der Teil vor dem ersten Bindestrich, z. B. `realesrgan`), im Scripts-Ordner von
+  `pip install --user` und in `~/.cargo/bin`; anderswo den vollen Pfad in den Befehl schreiben.
+  `cargo test -- --ignored` startet alle Vorlagen einmal mit den installierten Werkzeugen.
+- **Eigene Werkzeuge:** jedes Programm, das eine Datei liest und eine schreibt – z. B. ein
+  Python-Skript mit einem eigenen Modell oder ein ComfyUI-Workflow über die Kommandozeile.
+
 ## Transformieren, Größe, Freistellen
 
 - **Verschieben / Transformieren (V):** Um die gewählte Ebene liegt ein Rahmen. Innen ziehen
@@ -210,7 +276,7 @@ wird. Sonst fügt Strg+V eine neue Pixelebene ein.
   dreht (Shift: 15°-Schritte); dann läuft eine
   **freie Transformation**, die immer vom Original rechnet: Enter übernimmt, Esc verwirft.
   **Strg+T** startet sie direkt. Im Werkzeugpanel: X/Y, Breite/Höhe in %, Winkel, Spiegeln.
-- Gilt für Bild- und Vektorebenen (Pfade bleiben scharf) und – bei „Paint on: Mask“ – für die
+- Gilt für Bild-, Vektor- und Textebenen (Pfade und Text bleiben scharf) und – bei „Paint on: Mask“ – für die
   Maske. **Mit Auswahl** bewegt sich nur der ausgewählte Teil, die Auswahl wandert mit.
 - Bildebenen sind so groß wie die Leinwand: Was nach dem Übernehmen außerhalb liegt, ist weg.
 - **Freistellen (C):** Rechteck aufziehen, mit den Griffen anpassen, Enter stellt frei.
@@ -230,7 +296,8 @@ wird. Sonst fügt Strg+V eine neue Pixelebene ein.
   Generator und jedes Werkzeug): **Settings ▸ Keyboard shortcuts…** – Kürzel anklicken, neue
   Tasten drücken; „+“ fügt ein weiteres hinzu, Doppelbelegungen sind markiert. Gespeichert wird in
   `shortcuts.txt` im Einstellungsordner (Windows: `%APPDATA%\Pixelwerk\data`), eine Zeile pro
-  Befehl (`file.save = Ctrl+S`, mehrere mit Komma, leer = keins). Die Datei lässt sich auch von
+  Befehl (`file.save = Ctrl+S`, mehrere mit Komma, leer = keins; Effekte heißen nach ihrer festen
+  Id, z. B. `effect.twist` und `adjustment.twist`). Die Datei lässt sich auch von
   Hand bearbeiten und mit „Reload file“ neu einlesen.
 - **Curves** (Effekt/Einstellungsebene): Kurven für RGB, Rot, Grün und Blau. Klick setzt einen
   Punkt, Ziehen verschiebt, Doppelklick oder aus dem Feld ziehen löscht.
@@ -242,6 +309,27 @@ wird. Sonst fügt Strg+V eine neue Pixelebene ein.
   Weiß), mit Größe, Breite und Winkel; kantenglatt.
 - **Cells** (Generator): Zellmuster – Abstand zum Zellpunkt, Kanten zwischen den Zellen oder ein
   Grau pro Zelle; Größe, Unregelmäßigkeit, Kantenbreite und Variation.
+
+**Generatoren aus GlitchR** (statt „Reroll“ gibt es überall den Regler **Variation**; die
+Zeit-Animation von GlitchR gibt es in Pixelwerk nicht):
+
+- **Color Bands:** eine Form (linear, gespiegelt, radial, Winkel, Raute, Quadrat, Spirale) läuft
+  mehrmals durch einen Verlauf – weich, in harten Stufen oder hart an den Farbstopps; Wellen und
+  Turbulenz biegen die Bänder.
+- **Color Pattern:** geometrische Muster (Streifen, Schachbrett, Sechsecke, Ringe, Truchet …) als
+  Verlauf, je Band oder schwarz/weiß.
+- **Geometric:** Op-Art aus Bändern und Linien, schwarz/weiß oder als Verlauf.
+- **Shape:** Linie, Dreieck, Vieleck, Stern, Kreis oder Ring als Distanzfeld – Größe, Streckung,
+  Drehung, runde Ecken, weiche Kante; Füllung Farbe oder Verlauf (linear, radial, Winkel, vom
+  Rand) mit Wiederholungen, Kontur, Hintergrund (auch transparent).
+- **Noise** (ersetzt das alte Rauschen): Perlin, fraktal, Grate, Zellen (Worley), Wert-, weißes
+  Rauschen oder Voronoi in eine Richtung; Größe, Streckung, Detail und Kontrast wechseln von
+  einem Start- zu einem Endwert; zwei Farben.
+- **Sky:** Himmel durch eine Kamera, als 360°-Panorama oder Fischauge – Verlauf, Preetham oder
+  physikalisch (Nishita: Luft, Staub, Ozon, Höhe); Sonne, flache oder aufgetürmte Wolken mit
+  Drift, Blitze, Sterne; darunter Boden, spiegelndes Wasser oder Himmel; Belichtung und
+  filmisches Tone-Mapping. Statt der Zeit gibt es „Cloud drift“; das Flackern der Blitze (nur
+  mit Animation sinnvoll) fehlt.
 - **Verlaufseditor** im Generator „Gradient“ und im Effekt **Ramp** (Helligkeit →
   Verlaufsfarbe): Klick in den Balken setzt einen Stopp, Stopps ziehen, nach unten wegziehen
   löscht; Farbe, Position und Umkehren darunter. Beide starten mit Schwarz → Weiß.
@@ -249,7 +337,8 @@ wird. Sonst fügt Strg+V eine neue Pixelebene ein.
 ## Effekte
 
 Jeder Effekt geht als Effektebene (wirkt auf die Ebene darunter) oder als Einstellungsebene
-(wirkt auf alles darunter), auch über die Schnellsuche.
+(wirkt auf alles darunter), auch über die Schnellsuche. Effekte und Generatoren stehen in den
+Menüs alphabetisch.
 
 - **Farbe:** Lighting (Belichtung, Kontrast, Lichter, Mitteltöne, Tiefen, Weiß, Schwarz – wie in
   Lightroom), Brightness / Contrast, Levels, Curves, Exposure (in linearem Licht, für 32 Bit),
@@ -257,6 +346,22 @@ Jeder Effekt geht als Effektebene (wirkt auf die Ebene darunter) oder als Einste
   hellstem/dunkelstem Kanal, Sättigung, Farbton oder einem Kanal; Mischmodi, Wiederholungen
   gespiegelt oder mit Sprüngen, Verschieben, Umkehren, Stärke; Standard Schwarz → Weiß),
   Threshold, Posterize, Tint, Grayscale, Invert.
+- **Vibrance:** hebt blasse Farben stärker an als kräftige; dazu normale Sättigung.
+- **Channel Mixer:** jeder Ausgabekanal aus Rot, Grün und Blau (−200…200 %) plus Konstante;
+  Monochrome für Schwarzweiß-Mischungen.
+- **LUT:** `.cube`-Datei (3D trilinear oder 1D, mit `DOMAIN_MIN/MAX`) wählen; Werte als
+  Anzeige (sRGB, die meisten LUTs) oder linear; Stärke. Im Projekt steht der Pfad – fehlt die
+  Datei, bleibt das Bild unverändert und der Name wird markiert.
+- **Duo Tone / Tri Tone:** Helligkeit → zwei bzw. drei Farben (Tiefen, Mitten, Lichter), Balance
+  und Stärke; Start Schwarz → (Grau →) Weiß.
+- **OCIO:** Umrechnung zwischen den Farbräumen der ACES-Config: ACES2065-1, ACEScg, ACEScct,
+  Linear Rec.709/sRGB, sRGB, Rec.1886 Rec.709, Linear Rec.2020, Rec.1886 Rec.2020, Linear
+  P3-D65, Display P3, ARRI LogC3 (EI800), Sony S-Log3/S-Gamut3.Cine; Belichtung dazwischen.
+  Gerechnet wird mit den gespeicherten Werten (8/16 Bit sRGB-kodiert, 32 Bit linear), ohne
+  Tone-Mapping. `.ocio`-Configs laden geht noch nicht (bräuchte die OpenColorIO-Bibliothek).
+- **LAB Colors** (aus GlitchR): L, a und b verschieben und verstärken, Helligkeit umkehren,
+  Chroma und Farbton (LCh), Kanäle tauschen, in Stufen schneiden, außerhalb des Farbraums
+  abschneiden oder überlaufen lassen.
 - **Blur:** Gauss, Box, Direction, Radial (Zoom) und Spin um eine Mitte, Lens (Bokeh-Scheibe);
   wahlweise nur Rot, Grün, Blau, Alpha, nur die Helligkeit oder nur die Farbe.
 - **Sharpen:** Sharpen (direkte Nachbarn) und Unsharp Mask (Radius, Schwelle); RGB oder nur
@@ -270,10 +375,56 @@ Jeder Effekt geht als Effektebene (wirkt auf die Ebene darunter) oder als Einste
   dazwischen, grau oder farbig, am stärksten in den Mitteltönen (wie Film), gleichmäßig, in den
   Tiefen oder in den Lichtern; Variation für ein anderes Muster.
 - **Curves:** die RGB-Kurve wirkt auf die Farben oder nur auf die Helligkeit; Stärke.
+- **Aus GlitchR** (Zufall über den Regler **Variation**):
+  **Glow** (Lichter strahlen, optional mit Streifen), **Light Streaks** (Sternfilter-Strahlen),
+  **Light Rays** (Lichtstrahlen von einem Punkt), **Light Leaks** (warme Lichteinfälle am Rand),
+  **Drop Shadow** (Schatten aus Transparenz oder dunklen Teilen); **Dither** (14 Verfahren, u. a.
+  Bayer, Blue Noise, Floyd–Steinberg, Atkinson; feste oder eigene Paletten), **Reduce Colors**,
+  **Palette From Image** (Palette aus einer Bilddatei auf das Bild übertragen), **Fill Areas**
+  (Flächen gleicher Farbe füllen, mit Ausschnitt und Kantenglättung), **Minimum / Maximum**
+  (Erodieren, Dilatieren, Öffnen, Schließen in verschiedenen Formen) und **Z-Map** (Tiefenkarte
+  aus Schärfe, Lage, Helligkeit, Sättigung und Mitte geschätzt, kantentreu geglättet). Effekte,
+  die das ganze Bild auswerten, rechnen bei Änderungen das ganze Bild neu. Text- und
+  Byte-Paletten aus GlitchRs Palette Transfer fehlen.
+- **Verzerren und Kacheln** (aus GlitchR): **Displace** (Pixel entlang Rauschen verschieben –
+  Perlin, fraktal, Grate, Zellen, Wert- oder weißes Rauschen; die Maske steuert die Stärke),
+  **Kaleidoscope** (Faltungen, auch ineinander), **Polar coordinates** (rechteckig ↔ polar,
+  kleiner Planet, Tunnel; Wiederholen, Spirale, Naht verstecken), **Sphere transform** (Blick in
+  eine Kuppel: Linien laufen in Zenit/Nadir zusammen, Zug zu Streifen), **Turbulence** (Farben
+  fließen wie Marmorierung, im ganzen Bild oder in einem Schwellenbereich, mit Filmfarben),
+  **Twist** (Wirbel mit Profilen und Ringen), **Grid** (Kopien in Spalten und Zeilen – Lücken,
+  versetzt wie Ziegel, gespiegelt, gedreht), **Shift** (Verschieben mit Wiederholung,
+  Spiegeln), **Tiling** (Kacheln, nahtlos oder stochastisch gemischt, Helligkeit/Farbe
+  ausgleichen) und **Transform** (Verschieben, Skalieren, Scheren, Drehen, Spiegeln um eine
+  Mitte). Am Rand wählbar: transparent, wiederholen, spiegeln oder Kante strecken; mehrere
+  Abtastpunkte je Pixel glätten enge Windungen. Mitten werden über Regler gesetzt (keine
+  Griffe auf der Leinwand), Bewegungsunschärfe aus der Animation fehlt.
+- **Keys** (aus GlitchR) machen Teile des Bildes transparent: **Luma Key** (dunkle oder helle
+  Teile, Schwelle und Weichheit), **Color Key** (eine Farbe wie beim Green Screen – Toleranz,
+  Weichheit, Gewicht der Helligkeit, Spill-Unterdrückung) und **Find Key** (behält, was eine
+  einfache Bildanalyse findet: Motiv, Hintergrund, Himmel oder Nahes nach der Z-Map; kein
+  gelerntes Modell). Alle drei: Kante weichzeichnen, Choke (Kante hinein/heraus), umkehren,
+  Matte zeigen. Find Key zeigt nur die Einstellungen der gewählten Art und rechnet die Analyse
+  nicht neu, solange sich nur die Matte-Einstellungen ändern.
+- **Glitch** (aus GlitchR): **Pixelsort** (Läufe zwischen zwei Helligkeitsschwellen sortieren –
+  nach Helligkeit, Farbton, Sättigung oder Kanal, in jedem Winkel, mit Überhang in leere
+  Flächen), **Pixelstretch** (Pixel eines Schwellenbereichs dehnen – überdeckend oder schiebend),
+  **Pixelbleed** (Pixel laufen in Streifen aus und gehen in eine Zielfarbe über), **Bleed** (Blut
+  sammelt sich an den Unterkanten von Formen und tropft ab, mit Glanz; „Progress“ steuert, wie
+  weit), **Datamosh** (Makroblöcke werden wie in einem Video ohne Schlüsselbilder mitgezogen),
+  **Block-Glitch** (Rechtecke verschieben, Kanäle tauschen, invertieren, verschmieren, vergröbern,
+  Median), **Bitcrush** (weniger Bits je Kanal, Bayer- oder Rausch-Dithering, große Pixel),
+  **RGB-Distort** (Kanäle gegeneinander verschieben, Welle, Kanalreihenfolge), **Slice shift**
+  (zufällige Streifen verschieben, auch nur ein Kanal) und **Slitscan** (Zeilen zunehmend
+  verschieben – linear, exponentiell, zufällig). Zufall über „Variation“. Pixelsort, Pixelstretch
+  und Pixelbleed arbeiten auf Wunsch mit großen Pixeln (Blockgröße 1–32 px oder zufällig in
+  Bändern); unveränderte Stellen bleiben dabei scharf.
+- **Normals:** Normal Map aus Helligkeit oder einem Kanal – Stärke, Glätten, Höhe umkehren,
+  OpenGL (Y+) oder DirectX (Y−).
 - **Weitere Filter:** Pixelate (Zellen hängen an der Leinwand). Filter rechnen in
   linearem Licht mit vormultiplizierter Deckkraft – keine dunklen Säume an transparenten Kanten.
 - **Mit Pass:** Effekte können wie Masken auf einen **Pass verlinken** (Source + Kanal).
-  **Displace** verschiebt Pixel nach dem Pass (50 % Grau bleibt, Weiß/Schwarz verschieben am
+  **Displace (pass)** verschiebt Pixel nach dem Pass (50 % Grau bleibt, Weiß/Schwarz verschieben am
   weitesten in bzw. gegen die Richtung). **Variable Blur** macht weiß unscharf und schwarz
   scharf (umkehrbar) – z. B. Tiefenunschärfe aus einem Tiefen-Pass. Änderungen am Pass wirken
   sofort.
@@ -387,6 +538,7 @@ Die Standardbelegung – alles änderbar unter Settings ▸ Keyboard shortcuts:
 | Farben Schwarz/Weiß / tauschen | D / X |
 | Rote Masken-Anzeige           | \ |
 | Zeichenstift / Pfadauswahl    | P / A |
+| Text                          | T |
 | Auswahl aus Pfaden            | Strg+Enter |
 | Kopieren / Einfügen           | Strg+C / Strg+V |
 | Zoom                          | Mausrad |
@@ -395,15 +547,19 @@ Die Standardbelegung – alles änderbar unter Settings ▸ Keyboard shortcuts:
 ## Erweitern
 
 - **Neuer Effekt** (`src/effects/mod.rs`): Struct anlegen, `Effect` implementieren, in `EFFECTS`
-  eintragen. Die Einstellungen als `LazyLock<Vec<Param>>` beschreiben (`Param::slider`, `choice`,
-  `toggle`, `color`) – Oberfläche, Projektdatei und Cache ergeben sich daraus.
+  eintragen (alphabetisch – ein Test prüft das). Die Einstellungen als `LazyLock<Vec<Param>>`
+  beschreiben (`Param::slider`, `choice`, `toggle`, `color`, `curves`, `gradient`, `file`) –
+  Oberfläche, Projektdatei und Cache ergeben sich daraus; `.shown_when("key", &[…])` zeigt
+  einen Regler nur bei bestimmten Werten einer Auswahl. Farbraum-Umrechnungen mit den
+  gespeicherten Werten: `src.map_raw(…)`.
   Pro-Pixel: `src.map_perceptual(|[r, g, b, a]| …)` bzw. `map_perceptual_xy` mit Position
   (dann `origin` addieren – `src` kann ein Ausschnitt sein); liest der Effekt Nachbarpixel,
   `margin()` überschreiben;
   `imageops`: `map_raster!(src, img => imageops::…(img))`. Zufall über `rng::unit(rng::stream(seed, n), x, y)` mit
   einem Seed aus den Werten (z. B. Regler „Variation“).
   `apply` muss bei gleichen Werten immer dasselbe liefern.
-- **Neuer Generator** (`src/generators.rs`): `Generator` implementieren, in `GENERATORS` eintragen;
+- **Neuer Generator** (`src/generators.rs`): `Generator` implementieren, in `GENERATORS` eintragen
+  (alphabetisch);
   `Raster::from_fn(w, h, depth, |x, y| [r, g, b, a])` erzeugt das Bild in jeder Bit-Tiefe.
 - **Neues Werkzeug** (`src/tools/`): `Tool` implementieren, in `default_tools()` eintragen. Die
   Pixelarbeit generisch über `S: Sample` auf einer `View<S>` schreiben und mit
@@ -415,3 +571,4 @@ Die Standardbelegung – alles änderbar unter Settings ▸ Keyboard shortcuts:
 ## Nächste Schritte
 
 - **Formate:** HEIC lesen und schreiben, AVIF lesen (brauchen native Bibliotheken), Kamera-RAW.
+- **OCIO:** echte `.ocio`-Configs laden (OpenColorIO-Bibliothek), ACES-Tone-Mapping.

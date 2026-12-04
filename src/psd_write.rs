@@ -106,6 +106,10 @@ impl Builder<'_> {
                     self.notes.converted = true;
                     Some(shape.render(w, h, depth))
                 }
+                LayerKind::Text(text) => {
+                    self.notes.converted = true;
+                    Some(text.render(w, h, depth))
+                }
                 LayerKind::Generator { generator, values } => {
                     self.notes.converted = true;
                     Some(generator.generate(w, h, depth, values))

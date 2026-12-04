@@ -343,15 +343,8 @@ pub fn save_psd(raster: &Raster, path: &Path, name: &str) -> anyhow::Result<()> 
 
 fn svg_tree(path: &Path) -> anyhow::Result<resvg::usvg::Tree> {
     let data = std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
-    // Systemschriften nur einmal laden (dauert ein paar Sekunden)
-    static FONTS: std::sync::LazyLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
-        std::sync::LazyLock::new(|| {
-            let mut db = resvg::usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            std::sync::Arc::new(db)
-        });
     let options = resvg::usvg::Options {
-        fontdb: FONTS.clone(),
+        fontdb: crate::text::fonts(),
         ..Default::default()
     };
     resvg::usvg::Tree::from_data(&data, &options)

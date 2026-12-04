@@ -1,6 +1,7 @@
 // Im Release-Build unter Windows kein Konsolenfenster öffnen.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod app;
 mod blend;
 mod canvas;
@@ -15,6 +16,7 @@ mod geometry;
 mod history;
 mod layers;
 mod mask;
+mod noise;
 mod params;
 mod project;
 mod psd_write;
@@ -22,6 +24,7 @@ mod raster;
 mod render;
 mod rng;
 mod selection;
+mod text;
 mod tools;
 mod vector;
 

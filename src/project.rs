@@ -25,6 +25,7 @@ use crate::layers::{new_id, Container, Layer, LayerId, LayerKind, StackState, To
 use crate::mask::{Channel, Mask, PassLink};
 use crate::params::Values;
 use crate::raster::{BitDepth, Raster, ViewTransform};
+use crate::text::TextLayer;
 use crate::vector::VectorShape;
 
 pub const EXTENSION: &str = "pixelwerk";
@@ -99,6 +100,9 @@ enum KindFile {
     },
     Vector {
         shape: VectorShape,
+    },
+    Text {
+        text: TextLayer,
     },
 }
 
@@ -177,6 +181,7 @@ fn layer_files(
                 LayerKind::Vector(shape) => KindFile::Vector {
                     shape: shape.clone(),
                 },
+                LayerKind::Text(text) => KindFile::Text { text: text.clone() },
             };
             let mask = match &layer.mask {
                 Some(m) => Some(MaskFile {
@@ -395,6 +400,7 @@ impl Loader {
                     children: self.list(children, own.unwrap_or(depth))?,
                 }),
                 KindFile::Vector { shape } => LayerKind::Vector(shape),
+                KindFile::Text { text } => LayerKind::Text(text),
             };
             if !tone.exposure.is_finite() {
                 tone.exposure = 0.0;
@@ -464,7 +470,7 @@ mod tests {
     use super::*;
     use crate::effects::Grain;
     use crate::export::temp;
-    use crate::generators::Noise;
+    use crate::generators::by_id;
     use crate::params::Value;
 
     #[test]
@@ -480,7 +486,7 @@ mod tests {
         if let LayerKind::Effect { values, .. } = &mut grain.kind {
             values.set("amount", Value::Num(80.0));
         }
-        let mut noise = Layer::generator(&Noise);
+        let mut noise = Layer::generator(by_id("noise").unwrap());
         noise.visible = false;
 
         let state = StackState {
@@ -534,7 +540,11 @@ mod tests {
             output: ViewTransform::Agx,
             exposure: -1.5,
         };
-        let group = Layer::container("Group", None, vec![Layer::generator(&Noise)]);
+        let group = Layer::container(
+            "Group",
+            None,
+            vec![Layer::generator(by_id("noise").unwrap())],
+        );
         let state = StackState {
             width: 4,
             height: 4,
@@ -665,6 +675,24 @@ mod tests {
         };
         let link = link.expect("effect keeps its pass link");
         assert_eq!((link.pass, link.channel), (back.passes[0].id, Channel::Red));
+    }
+
+    #[test]
+    fn text_layers_roundtrip() {
+        let mut text = TextLayer::at([3.0, 4.0], [0.2, 0.4, 0.6, 1.0], 20.0);
+        text.text = "Zwei\nZeilen".to_owned();
+        text.bold = true;
+        text.align = crate::text::Align::Center;
+        text.then([2.0, 0.0, 1.0, 0.0, 2.0, -1.0]);
+        let state = StackState::new(8, 8, BitDepth::U8, vec![Layer::text("T", text.clone())]);
+        let path = temp("text.pixelwerk");
+        save(&state, &path).unwrap();
+        let (back, warnings) = load(&path).unwrap();
+        assert!(warnings.is_empty());
+        let LayerKind::Text(t) = &back.layers[0].kind else {
+            panic!("text layer expected")
+        };
+        assert_eq!(t, &text);
     }
 
     #[test]

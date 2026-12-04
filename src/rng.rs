@@ -25,6 +25,31 @@ pub fn unit(seed: u64, a: u32, b: u32) -> f32 {
     (hash3(seed, a, b) >> 40) as f32 / (1u64 << 24) as f32
 }
 
+/// Folge von Zufallszahlen aus einem Seed (für Effekte, die nacheinander würfeln).
+pub struct Seq(u64);
+
+impl Seq {
+    pub fn new(seed: u64) -> Self {
+        Seq(stream(seed, 0x5E9))
+    }
+
+    /// Zufallswert in 0..1.
+    pub fn f64(&mut self) -> f64 {
+        self.0 = mix(self.0);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Ganze Zahl in 0..n.
+    pub fn below(&mut self, n: usize) -> usize {
+        ((self.f64() * n as f64) as usize).min(n.saturating_sub(1))
+    }
+
+    pub fn u64(&mut self) -> u64 {
+        self.0 = mix(self.0);
+        self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

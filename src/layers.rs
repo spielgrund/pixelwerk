@@ -31,6 +31,7 @@ use crate::generators::Generator;
 use crate::mask::Mask;
 use crate::params::Values;
 use crate::raster::{BitDepth, Raster, ViewTransform};
+use crate::text::TextLayer;
 use crate::vector::VectorShape;
 
 pub type LayerId = u64;
@@ -108,6 +109,8 @@ pub enum LayerKind {
     Container(Container),
     /// Bezier-Pfade, gefüllt mit einer Farbe.
     Vector(VectorShape),
+    /// Bearbeitbarer Text.
+    Text(TextLayer),
 }
 
 #[derive(Clone)]
@@ -185,11 +188,18 @@ impl Layer {
         Self::with_kind(name, LayerKind::Vector(shape))
     }
 
+    pub fn text(name: impl Into<String>, text: TextLayer) -> Self {
+        Self::with_kind(name, LayerKind::Text(text))
+    }
+
     /// Darf in die Passes (Bild-, Vektor- und Generatorebenen)?
     pub fn can_be_pass(&self) -> bool {
         matches!(
             self.kind,
-            LayerKind::Image(_) | LayerKind::Vector(_) | LayerKind::Generator { .. }
+            LayerKind::Image(_)
+                | LayerKind::Vector(_)
+                | LayerKind::Text(_)
+                | LayerKind::Generator { .. }
         )
     }
 
@@ -233,6 +243,7 @@ impl Layer {
                 Some(d) => d.label(),
             },
             LayerKind::Vector(_) => "Vector",
+            LayerKind::Text(_) => "Text",
         }
     }
 
@@ -266,6 +277,7 @@ impl Layer {
             ) => e1.id() == e2.id() && v1 == v2 && a1 == a2 && l1 == l2,
             (LayerKind::Container(a), LayerKind::Container(b)) => a.same(b),
             (LayerKind::Vector(a), LayerKind::Vector(b)) => a == b,
+            (LayerKind::Text(a), LayerKind::Text(b)) => a == b,
             _ => false,
         };
         kind && self.id == other.id

@@ -31,6 +31,7 @@ use eframe::egui;
 use crate::blend::BlendMode;
 use crate::layers::{Container, Layer, LayerId, LayerKind, StackState, Tone};
 use crate::raster::{BitDepth, Raster, Region};
+use crate::text::TextLayer;
 use crate::vector::VectorShape;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -347,6 +348,7 @@ impl Renderer {
         match &pass.kind {
             LayerKind::Image(raster) => Some(self.image_source(id, raster, depth, pass.tone)),
             LayerKind::Vector(shape) => Some(self.vector_source(id, shape, w, h, depth)),
+            LayerKind::Text(text) => Some(self.text_source(id, text, w, h, depth)),
             LayerKind::Generator { generator, values } => {
                 Some(self.generator_source(id, *generator, values, w, h, depth))
             }
@@ -389,6 +391,25 @@ impl Renderer {
         });
         self.cached(id, Stage::Source, vec![], key, 0, |_, _| {
             shape.render(w, h, depth)
+        })
+    }
+
+    /// Gesetzter Text einer Textebene.
+    fn text_source(
+        &mut self,
+        id: LayerId,
+        text: &TextLayer,
+        w: u32,
+        h: u32,
+        depth: BitDepth,
+    ) -> Arc<Raster> {
+        let key = hash_of(|hs| {
+            hs.write_u8(b'T');
+            (w, h, depth).hash(hs);
+            text.hash_into(hs);
+        });
+        self.cached(id, Stage::Source, vec![], key, 0, |_, _| {
+            text.render(w, h, depth)
         })
     }
 
@@ -462,6 +483,7 @@ impl Renderer {
                 }
                 LayerKind::Container(c) => self.container(head.id, c, head.tone, w, h, depth),
                 LayerKind::Vector(shape) => self.vector_source(head.id, shape, w, h, depth),
+                LayerKind::Text(text) => self.text_source(head.id, text, w, h, depth),
                 // Einstellungsebene: arbeitet auf allem darunter; Deckkraft/Modus erst beim Auflegen
                 LayerKind::Effect { .. } => self.effect_layer(head, canvas.clone(), false),
             };

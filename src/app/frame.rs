@@ -203,6 +203,7 @@ impl EditorApp {
         match self.special_tool() {
             Some(Special::Transform) => self.transform_events(ev),
             Some(Special::Crop) => self.crop_events(ev),
+            Some(Special::Text) => self.text_events(ev),
             None => return false,
         }
         true
@@ -432,6 +433,13 @@ impl EditorApp {
                     ..Default::default()
                 })
             }
+            Special::Text => {
+                let (_, [x0, y0, x1, y1]) = self.selected_text()?;
+                Some(FrameOverlay {
+                    corners: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                    ..Default::default()
+                })
+            }
         }
     }
 
@@ -455,6 +463,12 @@ impl EditorApp {
                 Some(frame.hit(hover, radius))
             }
             Special::Crop => self.crop.rect.and_then(|r| r.hit(hover, radius)),
+            Special::Text => {
+                let inside = self
+                    .selected_text()
+                    .is_some_and(|(_, b)| contains(b, hover, radius));
+                return Some(if inside { C::Move } else { C::Text });
+            }
         };
         Some(match grab {
             Some(Grab::Move) => C::Move,
@@ -590,7 +604,60 @@ impl EditorApp {
                     self.crop_to_selection();
                 }
             }
-            None => {}
+            Some(Special::Text) | None => {}
+        }
+    }
+
+    /// Gewählte Textebene und ihr umgebendes Rechteck.
+    fn selected_text(&mut self) -> Option<(LayerId, [f32; 4])> {
+        if self.mask_target {
+            return None;
+        }
+        let doc = self.doc.as_ref()?;
+        let id = doc.selected()?;
+        if !matches!(doc.state().layer(id)?.kind, LayerKind::Text(_)) {
+            return None;
+        }
+        Some((id, self.transform_bounds()?))
+    }
+
+    /// Text-Werkzeug: in einen Text klicken und ziehen verschiebt ihn, anderswo klicken legt
+    /// einen neuen an (und lässt ihn gleich ziehen).
+    fn text_events(&mut self, ev: &CanvasEvents) {
+        if let Some(p) = ev.press {
+            let radius = self.handle_radius();
+            let hit = self
+                .selected_text()
+                .filter(|(_, b)| contains(*b, p, radius));
+            let id = match hit {
+                Some((id, _)) => id,
+                None => {
+                    let Some(doc) = &mut self.doc else { return };
+                    let id = super::add_text_layer(doc, p, self.tool_state.color);
+                    doc.select(id);
+                    self.mask_target = false;
+                    self.status = "New text layer – type in the Properties panel".to_owned();
+                    id
+                }
+            };
+            self.text_drag = Some((id, p));
+        }
+        if let (Some(p), Some((id, last))) = (ev.drag, &mut self.text_drag) {
+            let (dx, dy) = (p[0] - last[0], p[1] - last[1]);
+            *last = p;
+            let id = *id;
+            let Some(doc) = &mut self.doc else { return };
+            let before = doc.state().clone();
+            if let Some(LayerKind::Text(t)) = doc.state_mut().layer_mut(id).map(|l| &mut l.kind) {
+                t.translate(dx, dy);
+                doc.interact(before);
+            }
+        }
+        if ev.release {
+            self.text_drag = None;
+            if let Some(doc) = &mut self.doc {
+                doc.finish_interaction();
+            }
         }
     }
 
@@ -760,4 +827,9 @@ impl EditorApp {
             self.image_size_dialog = None;
         }
     }
+}
+
+/// Liegt `p` im Rechteck (x0, y0, x1, y1), mit `margin` Spielraum?
+fn contains(b: [f32; 4], p: Point, margin: f32) -> bool {
+    p[0] >= b[0] - margin && p[0] <= b[2] + margin && p[1] >= b[1] - margin && p[1] <= b[3] + margin
 }

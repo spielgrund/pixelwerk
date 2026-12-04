@@ -1,5 +1,6 @@
 //! Hauptanwendung: Menüs, Werkzeuge, Ebenenpanel, Statusleiste, Dialoge.
 
+mod ai;
 mod clipboard;
 mod frame;
 mod search;
@@ -29,6 +30,7 @@ use crate::project;
 use crate::raster::{BitDepth, Raster, Region, ViewTransform};
 use crate::render::{Delta, Performance, RenderWorker, Renderer};
 use crate::selection::{self, gray_of, Combine, Edit, Modify};
+use crate::text::{Align, TextLayer};
 use crate::tools::{self, Opt, Point, Tool, ToolResult, ToolState, VectorKey};
 use crate::vector::VectorShape;
 
@@ -47,6 +49,8 @@ enum LayerAction {
     AddPixelLayer,
     /// Neue leere Vektorebene (Pfade mit dem Zeichenstift).
     AddVectorLayer,
+    /// Neue Textebene.
+    AddTextLayer,
     /// Auswahl aus den Pfaden der gewählten Vektorebene.
     VectorToSelection,
     /// Neue Vektorebene mit dem Umriss der Auswahl als Pfad.
@@ -299,6 +303,8 @@ pub struct EditorApp {
     bounds_cache: BoundsCache,
     /// Verschieben-Werkzeug auf einer Verlaufsebene: gezogener Punkt (true = Endpunkt).
     gradient_grab: Option<bool>,
+    /// Text-Werkzeug: gezogene Textebene und letzter Mauspunkt.
+    text_drag: Option<(LayerId, Point)>,
     canvas_size_dialog: Option<CanvasSizeDialog>,
     image_size_dialog: Option<ImageSizeDialog>,
     quick_search: Option<QuickSearch>,
@@ -309,6 +315,8 @@ pub struct EditorApp {
     unsaved_prompt: Option<Pending>,
     /// SVG: erst die Pixelgröße wählen.
     svg_dialog: Option<SvgDialog>,
+    /// Lokale KI-Werkzeuge (Menü „AI“).
+    ai: ai::AiUi,
     /// Fenster nach der Nachfrage wirklich schließen.
     close_now: bool,
     allow_close: bool,
@@ -328,6 +336,10 @@ pub struct EditorApp {
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        // Systemschriften im Hintergrund laden: der erste Text soll nicht warten
+        std::thread::spawn(|| {
+            crate::text::families();
+        });
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
@@ -382,6 +394,7 @@ impl EditorApp {
             crop: CropSession::default(),
             bounds_cache: None,
             gradient_grab: None,
+            text_drag: None,
             canvas_size_dialog: None,
             image_size_dialog: None,
             quick_search: None,
@@ -389,6 +402,7 @@ impl EditorApp {
             shortcut_editor: None,
             unsaved_prompt: None,
             svg_dialog: None,
+            ai: ai::AiUi::load(),
             close_now: false,
             allow_close: false,
             new_dialog: None,
@@ -711,6 +725,15 @@ impl EditorApp {
                 doc.select(id);
                 self.mask_target = false;
                 self.status = "New vector layer – draw paths with the Pen (P)".to_owned();
+                return;
+            }
+            LayerAction::AddTextLayer => {
+                let (w, h) = doc.size();
+                let at = [w as f32 * 0.1, h as f32 * 0.1];
+                let id = add_text_layer(doc, at, self.tool_state.color);
+                doc.select(id);
+                self.mask_target = false;
+                self.status = "New text layer – type in the Properties panel".to_owned();
                 return;
             }
             LayerAction::VectorToSelection => {
@@ -1231,7 +1254,7 @@ impl EditorApp {
             return (!doc.state().is_shown(layer.id)).then_some(PaintBlock::Hidden);
         }
         match layer.kind {
-            LayerKind::Generator { .. } | LayerKind::Vector(_) => {
+            LayerKind::Generator { .. } | LayerKind::Vector(_) | LayerKind::Text(_) => {
                 Some(PaintBlock::Convertible(layer.id))
             }
             LayerKind::Effect { .. } => Some(PaintBlock::NotImage),
@@ -1253,6 +1276,9 @@ impl EditorApp {
                     layer.kind = LayerKind::Image(Arc::new(image));
                 } else if let LayerKind::Vector(shape) = &layer.kind {
                     let image = shape.render(w, h, depth);
+                    layer.kind = LayerKind::Image(Arc::new(image));
+                } else if let LayerKind::Text(text) = &layer.kind {
+                    let image = text.render(w, h, depth);
                     layer.kind = LayerKind::Image(Arc::new(image));
                 }
             }
@@ -2214,6 +2240,8 @@ impl EditorApp {
                         ui.close_menu();
                     }
                 });
+
+                ui.menu_button("AI", |ui| self.ai_menu(ui));
 
                 ui.menu_button("View", |ui| {
                     if ui
@@ -3212,6 +3240,14 @@ fn layer_add_menus(ui: &mut egui::Ui, action: &mut Option<LayerAction>) {
         ui.close_menu();
     }
     if ui
+        .button("+ Text layer")
+        .on_hover_text("Editable text – or click on the canvas with the Text tool (T)")
+        .clicked()
+    {
+        *action = Some(LayerAction::AddTextLayer);
+        ui.close_menu();
+    }
+    if ui
         .button("+ Image…")
         .on_hover_text("Add an image file as a new layer")
         .clicked()
@@ -3430,6 +3466,17 @@ fn properties_ui(
                 }
             });
             ui.weak("Draw with the Pen (P), edit with Path select (A).");
+        }
+        LayerKind::Text(text) => {
+            changed |= text_ui(ui, id, text);
+            if ui
+                .button("Convert to pixel layer")
+                .on_hover_text("Replace the text by its pixels – it can't be edited as text then")
+                .clicked()
+            {
+                *action = Some(LayerAction::Rasterize(id));
+            }
+            ui.weak("Click on the canvas with the Text tool (T) for new text, drag text to move it. Scale and rotate with Move / Transform (V).");
         }
         LayerKind::Generator { generator, values } => {
             ui.strong(generator.name());
@@ -3782,6 +3829,7 @@ fn own_pixels(doc: &Document, id: LayerId) -> Option<Raster> {
     match &doc.state().layer(id)?.kind {
         LayerKind::Image(r) => Some((**r).clone()),
         LayerKind::Vector(shape) => Some(shape.render(w, h, depth)),
+        LayerKind::Text(text) => Some(text.render(w, h, depth)),
         LayerKind::Generator { generator, values } => Some(generator.generate(w, h, depth, values)),
         _ => None,
     }
@@ -3816,6 +3864,149 @@ fn add_vector_layer(doc: &mut Document, color: [f32; 4]) -> LayerId {
     let selected = doc.selected();
     doc.apply(|s| s.insert_group(selected, layer));
     id
+}
+
+/// Neue Textebene über der gewählten mit dem Ausrichtungspunkt bei `at`; das Textfeld im
+/// Eigenschaftenpanel bekommt den Fokus.
+pub(crate) fn add_text_layer(doc: &mut Document, at: tools::Point, color: [f32; 4]) -> LayerId {
+    let (_, h) = doc.size();
+    // eine Größe, die zur Leinwand passt: etwa ein Zwölftel ihrer Höhe
+    let size = (h as f32 / 12.0).clamp(12.0, 400.0).round();
+    let layer = Layer::text("Text", TextLayer::at(at, color, size));
+    let id = layer.id;
+    let selected = doc.selected();
+    doc.apply(|s| s.insert_group(selected, layer));
+    FOCUS_TEXT.store(true, std::sync::atomic::Ordering::Relaxed);
+    id
+}
+
+/// Das Textfeld der Textebene soll beim nächsten Zeichnen den Fokus bekommen.
+static FOCUS_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Einstellungen einer Textebene. Rückgabe: wurde etwas geändert?
+fn text_ui(ui: &mut egui::Ui, id: LayerId, text: &mut TextLayer) -> bool {
+    let mut changed = false;
+    let edit = ui.add(
+        egui::TextEdit::multiline(&mut text.text)
+            .id(egui::Id::new(("text_layer", id)))
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .hint_text("Type your text here"),
+    );
+    if FOCUS_TEXT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        edit.request_focus();
+    }
+    changed |= edit.changed();
+    egui::Grid::new(("text_props", id))
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Font");
+            const DEFAULT: &str = "Default (sans-serif)";
+            let shown = if text.font.is_empty() {
+                DEFAULT.to_owned()
+            } else {
+                text.font.clone()
+            };
+            egui::ComboBox::from_id_salt(("font", id))
+                .selected_text(shown)
+                .width(170.0)
+                .height(360.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(text.font.is_empty(), DEFAULT).clicked() {
+                        text.font.clear();
+                        changed = true;
+                    }
+                    for f in crate::text::families() {
+                        if ui.selectable_label(&text.font == f, f).clicked() {
+                            text.font = f.clone();
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Size");
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut text.size)
+                            .range(1.0..=2000.0)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .suffix(" px"),
+                    )
+                    .changed();
+                let before = text.color;
+                params::color_button(ui, &mut text.color);
+                changed |= before != text.color;
+            });
+            ui.end_row();
+
+            ui.label("Style");
+            ui.horizontal(|ui| {
+                let bold = egui::RichText::new("B").strong();
+                if ui
+                    .selectable_label(text.bold, bold)
+                    .on_hover_text("Bold")
+                    .clicked()
+                {
+                    text.bold = !text.bold;
+                    changed = true;
+                }
+                let italic = egui::RichText::new("I").italics();
+                if ui
+                    .selectable_label(text.italic, italic)
+                    .on_hover_text("Italic")
+                    .clicked()
+                {
+                    text.italic = !text.italic;
+                    changed = true;
+                }
+                ui.separator();
+                for (align, label, tip) in [
+                    (Align::Left, "⬅", "Align left"),
+                    (Align::Center, "↔", "Center"),
+                    (Align::Right, "➡", "Align right"),
+                ] {
+                    if ui
+                        .selectable_label(text.align == align, label)
+                        .on_hover_text(tip)
+                        .clicked()
+                        && text.align != align
+                    {
+                        text.align = align;
+                        changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Line spacing");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut text.line_height)
+                        .range(0.5..=5.0)
+                        .speed(0.01)
+                        .fixed_decimals(2)
+                        .suffix(" ×"),
+                )
+                .changed();
+            ui.end_row();
+
+            ui.label("Letter spacing");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut text.letter_spacing)
+                        .range(-100.0..=500.0)
+                        .speed(0.1)
+                        .max_decimals(1)
+                        .suffix(" px"),
+                )
+                .changed();
+            ui.end_row();
+        });
+    changed
 }
 
 /// Pfade von Vektorebene `id` bearbeiten; Änderungen bis zum Loslassen sind ein Undo-Schritt.
@@ -3939,6 +4130,7 @@ impl eframe::App for EditorApp {
         self.shortcut_window(ctx);
         self.unsaved_window(ctx);
         self.svg_window(ctx);
+        self.ai_windows(ctx);
 
         // Bedienung abgeschlossen (Maus losgelassen) → ein Undo-Schritt
         if !ctx.input(|i| i.pointer.any_down()) {

@@ -1,8 +1,20 @@
 //! Generatoren: erzeugen ein Bild in Leinwandgröße (Farbfläche, Verlauf, Rauschen, Muster,
-//! Zellen …).
+//! Zellen, Farbbänder, Formen, Himmel …).
 //! Eine Generator-Ebene verhält sich sonst wie eine Bildebene: Effekte darüber wirken auf sie.
 
 use std::sync::LazyLock;
+
+mod bands;
+mod noise_field;
+mod patterns;
+mod shape;
+mod sky;
+
+use bands::ColorBands;
+use noise_field::NoiseField;
+use patterns::{ColorPattern, Geometric};
+use shape::Shape;
+use sky::Sky;
 
 use crate::params::{Param, Values};
 use crate::raster::{BitDepth, Raster};
@@ -17,7 +29,19 @@ pub trait Generator: Send + Sync {
     fn generate(&self, width: u32, height: u32, depth: BitDepth, v: &Values) -> Raster;
 }
 
-pub static GENERATORS: &[&dyn Generator] = &[&SolidColor, &Gradient, &Noise, &Pattern, &Cells];
+/// Alle Generatoren, alphabetisch nach Namen (so erscheinen sie in den Menüs).
+pub static GENERATORS: &[&dyn Generator] = &[
+    &Cells,
+    &ColorBands,
+    &ColorPattern,
+    &Geometric,
+    &Gradient,
+    &NoiseField,
+    &Pattern,
+    &Shape,
+    &Sky,
+    &SolidColor,
+];
 
 pub fn by_id(id: &str) -> Option<&'static dyn Generator> {
     GENERATORS.iter().copied().find(|g| g.id() == id)
@@ -130,76 +154,6 @@ impl Generator for Gradient {
                 (dx * d[0] + dy * d[1]) / len2
             };
             gradient.sample(repeat(t, mode))
-        })
-    }
-}
-
-pub struct Noise;
-
-static NOISE_PARAMS: LazyLock<Vec<Param>> = LazyLock::new(|| {
-    vec![
-        Param::slider("size", "Size", 1.0, 1000.0, 120.0)
-            .unit(" px")
-            .logarithmic(),
-        Param::slider("octaves", "Octaves", 1.0, 8.0, 4.0),
-        Param::slider("contrast", "Contrast", 0.0, 300.0, 100.0).unit(" %"),
-        Param::toggle("color", "Color", false),
-        Param::slider("variation", "Variation", 0.0, 100.0, 0.0)
-            .tip("Another pattern with the same look"),
-    ]
-});
-
-/// Wert-Rauschen mit weicher Interpolation auf einem Gitter der Weite 1.
-fn value_noise(seed: u64, x: f32, y: f32) -> f32 {
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
-    let (sx, sy) = (smooth(fx), smooth(fy));
-    let at = |i: f32, j: f32| rng::unit(seed, i as i32 as u32, j as i32 as u32);
-    let top = at(x0, y0) + (at(x0 + 1.0, y0) - at(x0, y0)) * sx;
-    let bottom = at(x0, y0 + 1.0) + (at(x0 + 1.0, y0 + 1.0) - at(x0, y0 + 1.0)) * sx;
-    top + (bottom - top) * sy
-}
-
-fn fractal(seed: u64, x: f32, y: f32, octaves: u32) -> f32 {
-    let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, 1.0, 0.0);
-    for o in 0..octaves {
-        sum += value_noise(rng::stream(seed, o as u64), x * freq, y * freq) * amp;
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.0;
-    }
-    sum / norm
-}
-
-impl Generator for Noise {
-    fn id(&self) -> &'static str {
-        "noise"
-    }
-    fn name(&self) -> &'static str {
-        "Noise"
-    }
-    fn params(&self) -> &'static [Param] {
-        &NOISE_PARAMS
-    }
-    fn generate(&self, w: u32, h: u32, depth: BitDepth, v: &Values) -> Raster {
-        let size = v.num("size").max(1.0);
-        let octaves = v.num("octaves").round().clamp(1.0, 8.0) as u32;
-        let contrast = v.num("contrast") / 100.0;
-        let colored = v.bool("color");
-        let seed = v.num("variation") as u64;
-        Raster::from_fn(w, h, depth, |x, y| {
-            let (fx, fy) = (x as f32 / size, y as f32 / size);
-            let ch = |c: u64| {
-                ((fractal(rng::stream(seed, 100 + c), fx, fy, octaves) - 0.5) * contrast + 0.5)
-                    .clamp(0.0, 1.0)
-            };
-            if colored {
-                [ch(0), ch(1), ch(2), 1.0]
-            } else {
-                let l = ch(0);
-                [l, l, l, 1.0]
-            }
         })
     }
 }
@@ -354,6 +308,14 @@ impl Generator for Cells {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generators_are_sorted_by_name() {
+        let names: Vec<String> = GENERATORS.iter().map(|g| g.name().to_lowercase()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
 
     #[test]
     fn generators_fill_canvas_in_every_depth() {

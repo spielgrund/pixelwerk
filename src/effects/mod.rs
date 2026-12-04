@@ -15,8 +15,19 @@
 //! (sonst funktioniert der Render-Cache nicht).
 
 mod color;
+mod depth;
 mod filters;
+mod glitch;
+mod grading;
+mod keys;
+mod light;
+mod minmax;
+mod normals;
 mod optics;
+pub(crate) mod pixels;
+pub(crate) mod reduce;
+mod tile;
+mod warp;
 
 pub use filters::Blur;
 
@@ -63,6 +74,10 @@ impl At {
     }
 }
 
+/// `margin` für Effekte, die das ganze Bild ansehen (Hauptfarben, Fehlerverteilung, Flächen):
+/// dann rechnet der Renderer immer die ganze Leinwand neu.
+pub(crate) const WHOLE: u32 = u32::MAX;
+
 pub trait Effect: Send + Sync {
     /// Stabiler Name für Projektdateien – nie ändern.
     fn id(&self) -> &'static str;
@@ -92,28 +107,70 @@ pub trait Effect: Send + Sync {
     }
 }
 
-/// Alle Effekte in Menü-Reihenfolge.
+/// Alle Effekte, alphabetisch nach Namen (so erscheinen sie in den Menüs).
 pub static EFFECTS: &[&dyn Effect] = &[
-    &BrightnessContrast,
-    &color::Lighting,
-    &color::Levels,
-    &Curves,
-    &color::Exposure,
-    &color::HueSaturation,
-    &color::Ramp,
-    &color::Threshold,
-    &color::Posterize,
-    &Tint,
-    &Grayscale,
-    &Invert,
-    &Grain,
+    &glitch::Bitcrush,
+    &glitch::Bleed,
+    &glitch::BlockGlitch,
     &Blur,
-    &filters::Sharpen,
-    &filters::Structure,
-    &filters::Pixelate,
-    &optics::Optics,
+    &BrightnessContrast,
+    &grading::ChannelMixer,
+    &keys::ColorKey,
+    &Curves,
+    &glitch::Datamosh,
+    &warp::NoiseDisplace,
     &filters::Displace,
+    &reduce::Dither,
+    &light::DropShadow,
+    &grading::DuoTone,
+    &color::Exposure,
+    &reduce::FillAreas,
+    &keys::FindKey,
+    &light::Glow,
+    &Grain,
+    &Grayscale,
+    &tile::Grid,
+    &color::HueSaturation,
+    &Invert,
+    &warp::Kaleidoscope,
+    &grading::LabColors,
+    &color::Levels,
+    &light::LightLeaks,
+    &light::LightRays,
+    &light::LightStreaks,
+    &color::Lighting,
+    &keys::LumaKey,
+    &grading::LutEffect,
+    &minmax::MinMax,
+    &normals::Normals,
+    &grading::Ocio,
+    &optics::Optics,
+    &reduce::PaletteFromImage,
+    &filters::Pixelate,
+    &glitch::PixelBleed,
+    &glitch::PixelSort,
+    &glitch::PixelStretch,
+    &warp::Polar,
+    &color::Posterize,
+    &color::Ramp,
+    &reduce::ReduceColors,
+    &glitch::RgbDistort,
+    &filters::Sharpen,
+    &tile::Shift,
+    &glitch::SliceShift,
+    &glitch::Slitscan,
+    &warp::SphereTransform,
+    &filters::Structure,
+    &color::Threshold,
+    &tile::Tiling,
+    &Tint,
+    &tile::Transform,
+    &grading::TriTone,
+    &warp::Turbulence,
+    &warp::Twist,
     &filters::VariableBlur,
+    &grading::Vibrance,
+    &depth::ZMap,
 ];
 
 pub fn by_id(id: &str) -> Option<&'static dyn Effect> {
@@ -456,6 +513,16 @@ mod tests {
 
     fn defaults(e: &dyn Effect) -> Values {
         Values::defaults(e.params())
+    }
+
+    #[test]
+    fn effects_are_sorted_by_name_with_unique_ids() {
+        let names: Vec<String> = EFFECTS.iter().map(|e| e.name().to_lowercase()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        let ids: std::collections::HashSet<_> = EFFECTS.iter().map(|e| e.id()).collect();
+        assert_eq!(ids.len(), EFFECTS.len());
     }
 
     #[test]

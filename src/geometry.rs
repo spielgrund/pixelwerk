@@ -241,6 +241,9 @@ pub fn resize_canvas(
         if let LayerKind::Vector(shape) = &mut layer.kind {
             shape.map_points(|[x, y]| [x + dx as f32, y + dy as f32]);
         }
+        if let LayerKind::Text(text) = &mut layer.kind {
+            text.translate(dx as f32, dy as f32);
+        }
         if let Some(m) = &mut layer.mask {
             let mut map = gray_raster(w, h, 1.0);
             map.paste_at(&m.map, dx, dy);
@@ -268,6 +271,9 @@ pub fn resize_image(s: &mut StackState, selection: &mut Option<Arc<Raster>>, w: 
         }
         if let LayerKind::Vector(shape) = &mut layer.kind {
             shape.map_points(|p| t.apply(p));
+        }
+        if let LayerKind::Text(text) = &mut layer.kind {
+            text.then(t.0);
         }
         if let Some(m) = &mut layer.mask {
             m.map = Arc::new(scale(&m.map));
@@ -328,7 +334,10 @@ pub enum Part {
 pub fn can_transform(layer: &Layer, part: Part) -> bool {
     match part {
         Part::Mask => layer.mask.is_some(),
-        Part::Pixels => matches!(layer.kind, LayerKind::Image(_) | LayerKind::Vector(_)),
+        Part::Pixels => matches!(
+            layer.kind,
+            LayerKind::Image(_) | LayerKind::Vector(_) | LayerKind::Text(_)
+        ),
     }
 }
 
@@ -368,6 +377,7 @@ pub fn content_bounds(layer: &Layer, part: Part, sel: Option<&Raster>) -> Option
             }
             (b[2] > b[0] && b[3] > b[1]).then_some(b)
         }
+        (Part::Pixels, LayerKind::Text(text)) => Some(text.bounds(w, h)),
         (Part::Pixels, LayerKind::Image(r)) => {
             let floating = match sel {
                 Some(s) => split(r, s).0,
@@ -421,6 +431,10 @@ pub fn transform_layer(layer: &mut Layer, part: Part, t: &Affine, sel: &mut Opti
             LayerKind::Vector(shape) => {
                 shape.map_points(|p| t.apply(p));
                 return; // Auswahl bleibt
+            }
+            LayerKind::Text(text) => {
+                text.then(t.0);
+                return;
             }
             LayerKind::Image(r) => {
                 *r = Arc::new(match sel.as_deref() {
